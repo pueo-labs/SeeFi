@@ -140,10 +140,12 @@ impl WindowSummary {
                 }
             }
         }
-        all_finite.sort_by(f32::total_cmp);
 
-        let noise_floor_median_db = quantile(&all_finite, 0.50);
-        let noise_floor_iqr_db = match (quantile(&all_finite, 0.25), quantile(&all_finite, 0.75)) {
+        let noise_floor_median_db = quantile(&mut all_finite, 0.50);
+        let noise_floor_iqr_db = match (
+            quantile(&mut all_finite, 0.25),
+            quantile(&mut all_finite, 0.75),
+        ) {
             (Some(q25), Some(q75)) => Some(q75 - q25),
             _ => None,
         };
@@ -159,22 +161,25 @@ impl WindowSummary {
             let mut bin_maxes = vec![f32::NEG_INFINITY; num_bins];
             let mut bin_occ = vec![0.0f32; num_bins];
 
-            for b in 0..num_bins {
-                let mut col = Vec::with_capacity(sweeps.len());
-                let mut above = 0usize;
+            let mut high_cnt = vec![0usize; num_bins];
+
+            // Gather a block of bins per pass so each sweep's memory is read in order.
+            for block in (0..num_bins).step_by(BIN_BLOCK) {
+                let mut cols: [Vec<f32>; BIN_BLOCK] =
+                    std::array::from_fn(|_| Vec::with_capacity(sweeps.len()));
                 for row in &sweeps {
-                    if let Some(v) = row.bins().get(b).and_then(|s| s.as_finite_db()) {
-                        col.push(v);
-                        if v > floor_db + 3.0 {
-                            above += 1;
-                        }
+                    for (col, s) in cols.iter_mut().zip(row.bins().iter().skip(block)) {
+                        col.extend(s.as_finite_db());
                     }
                 }
-                if !col.is_empty() {
-                    col.sort_by(f32::total_cmp);
-                    bin_medians[b] = quantile(&col, 0.50).unwrap_or(f32::NEG_INFINITY);
-                    bin_maxes[b] = *col.last().unwrap_or(&f32::NEG_INFINITY);
-                    bin_occ[b] = (above as f32) / (col.len() as f32);
+                for (b, col) in (block..num_bins).zip(&mut cols) {
+                    if let Some(&max) = col.iter().max_by(|a, b| a.total_cmp(b)) {
+                        let above = col.iter().filter(|&&v| v > floor_db + 3.0).count();
+                        high_cnt[b] = col.iter().filter(|&&v| v > floor_db + 15.0).count();
+                        bin_maxes[b] = max;
+                        bin_occ[b] = (above as f32) / (col.len() as f32);
+                        bin_medians[b] = quantile(col, 0.50).unwrap_or(f32::NEG_INFINITY);
+                    }
                 }
             }
 
@@ -225,16 +230,8 @@ impl WindowSummary {
             // along with its narrowband spectral skirt.
             let steady_radius = ((1_500_000 / bw_hz.max(1)).clamp(2, 24)) as usize;
             let mut steady_mask = vec![false; num_bins];
-            for b in 0..num_bins {
-                let mut high_cnt = 0usize;
-                for row in &sweeps {
-                    if let Some(v) = row.bins().get(b).and_then(|s| s.as_finite_db())
-                        && v > floor_db + 15.0
-                    {
-                        high_cnt += 1;
-                    }
-                }
-                if !sweeps.is_empty() && (high_cnt * 100 / sweeps.len()) >= 85 {
+            for (b, &high) in high_cnt.iter().enumerate() {
+                if (high * 100 / sweeps.len()) >= 85 {
                     let lo = b.saturating_sub(steady_radius);
                     let hi = (b + steady_radius).min(num_bins - 1);
                     for s in &mut steady_mask[lo..=hi] {
@@ -451,12 +448,18 @@ impl WindowSummary {
     }
 }
 
-fn quantile(sorted: &[f32], q: f64) -> Option<f32> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
-    sorted.get(idx.min(sorted.len() - 1)).copied()
+/// Bins gathered per pass over the sweeps.
+const BIN_BLOCK: usize = 32;
+
+/// Nearest-rank quantile. Reorders `values`, which is much faster than sorting them.
+fn quantile(values: &mut [f32], q: f64) -> Option<f32> {
+    let last = values.len().checked_sub(1)?;
+    let idx = (last as f64 * q).round() as usize;
+    Some(
+        *values
+            .select_nth_unstable_by(idx.min(last), f32::total_cmp)
+            .1,
+    )
 }
 
 #[cfg(test)]

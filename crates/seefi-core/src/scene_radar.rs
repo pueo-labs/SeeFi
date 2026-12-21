@@ -470,7 +470,7 @@ pub fn render_radar_3d(
         let map_y = 66;
         let total_h = top_h + gap_h + bot_h;
 
-        canvas.fb.fill_rounded_rect_aa(
+        canvas.fb().fill_rounded_rect_aa(
             map_x - 12,
             map_y - 26,
             map_w + 24,
@@ -487,7 +487,7 @@ pub fn render_radar_3d(
             CafDisplayStage::PostEca => &frame.caf_post_eca,
             CafDisplayStage::PostClean => &frame.caf_post_clean,
         };
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             map_x as f32,
             (map_y - 17) as f32,
             &format!("CAF RANGE-DOPPLER · {}", config.caf_stage.badge()),
@@ -518,14 +518,14 @@ pub fn render_radar_3d(
                 let db =
                     (p00 * (1.0 - wd) + p10 * wd) * (1.0 - wr) + (p01 * (1.0 - wd) + p11 * wd) * wr;
                 let v = ((db + 42.0) / 42.0).clamp(0.0, 1.0);
-                canvas.fb.set_px(map_x + px, map_y + py, lut.sample(v));
+                canvas.fb().set_px(map_x + px, map_y + py, lut.sample(v));
             }
         }
         // Subtle dashed 0 Hz ECA clutter-notch centerline
         let zero_px = map_x + map_w / 2;
         for py in (map_y..(map_y + top_h)).step_by(6) {
             canvas
-                .fb
+                .fb()
                 .vline(zero_px, py, (py + 2).min(map_y + top_h - 1), wall_edge);
         }
         // Pin CLEAN detections with crisp reticles
@@ -540,13 +540,13 @@ pub fn render_radar_3d(
                 let cx = map_x + (u * ((map_w - 1) as f32)).round() as i32;
                 let cy = map_y + ((1.0 - v) * ((top_h - 1) as f32)).round() as i32;
                 let rc = if idx == 0 { accent } else { cyan_col };
-                canvas.fb.stroke_rect(cx - 5, cy - 5, 11, 11, rc);
+                canvas.fb().stroke_rect(cx - 5, cy - 5, 11, 11, rc);
             }
         }
         canvas
-            .fb
+            .fb()
             .stroke_rect(map_x - 1, map_y - 1, map_w + 2, top_h + 2, wall_edge);
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             (map_x + 2) as f32,
             (map_y + top_h + 4) as f32,
             &format!(
@@ -566,7 +566,7 @@ pub fn render_radar_3d(
         let flash_str = md
             .estimated_flash_period_sec
             .map_or_else(|| "CONTINUOUS".to_owned(), |p| format!("T={p:.2}s"));
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             map_x as f32,
             (stft_y - 15) as f32,
             &format!(
@@ -598,21 +598,21 @@ pub fn render_radar_3d(
                 let db =
                     (p00 * (1.0 - wt) + p10 * wt) * (1.0 - wf) + (p01 * (1.0 - wt) + p11 * wt) * wf;
                 let v = ((db + 28.0) / 28.0).clamp(0.0, 1.0);
-                canvas.fb.set_px(map_x + px, stft_y + py, lut.sample(v));
+                canvas.fb().set_px(map_x + px, stft_y + py, lut.sample(v));
             }
         }
         // Subtle dashed 0 Hz horizontal centerline
         let zero_py = stft_y + bot_h / 2;
         for px in (map_x..(map_x + map_w)).step_by(6) {
             canvas
-                .fb
+                .fb()
                 .hline(px, (px + 2).min(map_x + map_w - 1), zero_py, wall_edge);
         }
         canvas
-            .fb
+            .fb()
             .stroke_rect(map_x - 1, stft_y - 1, map_w + 2, bot_h + 2, wall_edge);
         let span_s = (md.num_time_frames as f32) * md.hop_sec;
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             (map_x + 2) as f32,
             (stft_y + bot_h + 4) as f32,
             &format!("TIME 0.0 s -> {span_s:.2} s  (HANN 8x STFT)"),

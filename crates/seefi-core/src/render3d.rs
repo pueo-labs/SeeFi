@@ -231,15 +231,364 @@ impl CameraBasis {
     }
 }
 
+/// Queued work below this many pixels is drawn on the calling thread.
+const MIN_PARALLEL_COST: i64 = 60_000;
+/// More bands than threads, so a busy part of the image is shared out.
+const BANDS_PER_THREAD: usize = 4;
+
+/// Threads used for 3D drawing: all cores, up to 8. More adds start-up cost and little speed.
+fn raster_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
+}
+
+struct Tri {
+    s: [(f32, f32, f32); 3],
+    c: [Rgb8; 3],
+    inv_area: f32,
+    min_x: i32,
+    max_x: i32,
+    alpha: f32,
+    write_z: bool,
+}
+
+struct Line {
+    x0: f32,
+    y0: f32,
+    dx: f32,
+    dy: f32,
+    iza: f32,
+    diz: f32,
+    steps: i32,
+    color: Rgb8,
+    alpha: f32,
+}
+
+struct Splat {
+    sx: f32,
+    sy: f32,
+    r2_max: f32,
+    rgb: [f32; 3],
+    iz_test: f32,
+}
+
+struct Sphere {
+    sx: f32,
+    sy: f32,
+    px_r: f32,
+    x0: i32,
+    x1: i32,
+    color: Rgb8,
+    iz: f32,
+}
+
+/// Radial vignette behind the scene.
+struct Backdrop {
+    cx: f32,
+    cy: f32,
+    inv_rx: f32,
+    inv_ry: f32,
+    inner: Rgb8,
+    outer: Rgb8,
+}
+
+enum Shape {
+    Backdrop(Backdrop),
+    Tri(Tri),
+    Line(Line),
+    Splat(Splat),
+    Sphere(Sphere),
+}
+
+/// A shape and the rows it may touch (inclusive, inside the viewport).
+struct Queued {
+    y0: i32,
+    y1: i32,
+    shape: Shape,
+}
+
+fn draw_bands(bands: Vec<Band<'_>>, shapes: &[Queued]) {
+    for mut band in bands {
+        for q in shapes {
+            let (y0, y1) = (q.y0.max(band.y0), q.y1.min(band.y1));
+            if y0 > y1 {
+                continue;
+            }
+            match &q.shape {
+                Shape::Backdrop(b) => band.backdrop(b, y0, y1),
+                Shape::Tri(t) => band.tri(t, q.y0, y0, y1),
+                Shape::Line(l) => band.line(l),
+                Shape::Splat(s) => band.splat(s, y0, y1),
+                Shape::Sphere(s) => band.sphere(s, y0, y1),
+            }
+        }
+    }
+}
+
+/// Full-width rows `y0..=y1` of the image and depth buffer.
+struct Band<'a> {
+    y0: i32,
+    y1: i32,
+    w: usize,
+    vp_x0: i32,
+    vp_x1: i32,
+    rgb: &'a mut [u8],
+    zbuf: &'a mut [f32],
+}
+
+impl Band<'_> {
+    #[inline]
+    fn row(&self, y: i32) -> usize {
+        ((y - self.y0) as usize) * self.w
+    }
+
+    /// Same arithmetic as `FrameBuffer::blend_px`.
+    #[inline]
+    fn blend(&mut self, pix: usize, c: Rgb8, alpha: f32) {
+        if alpha <= 0.003 {
+            return;
+        }
+        let a = alpha.min(1.0);
+        let inv = 1.0 - a;
+        if let Some(px) = self.rgb.get_mut(pix * 3..pix * 3 + 3) {
+            for (d, s) in px.iter_mut().zip([c.r, c.g, c.b]) {
+                *d = (f32::from(*d) * inv + f32::from(s) * a).round() as u8;
+            }
+        }
+    }
+
+    fn backdrop(&mut self, b: &Backdrop, y0: i32, y1: i32) {
+        let dr = f32::from(b.outer.r) - f32::from(b.inner.r);
+        let dg = f32::from(b.outer.g) - f32::from(b.inner.g);
+        let db = f32::from(b.outer.b) - f32::from(b.inner.b);
+        let r0 = f32::from(b.inner.r) + 0.5;
+        let g0 = f32::from(b.inner.g) + 0.5;
+        let b0 = f32::from(b.inner.b) + 0.5;
+        for py in y0..=y1 {
+            let dy = ((py as f32) - b.cy) * b.inv_ry;
+            let dy2 = dy * dy;
+            let mut dx = ((self.vp_x0 as f32) - b.cx) * b.inv_rx;
+            let row = self.row(py);
+            for px in self.vp_x0..=self.vp_x1 {
+                let t = (dx * dx + dy2).min(1.0);
+                let o = (row + px as usize) * 3;
+                self.rgb[o] = (r0 + dr * t) as u8;
+                self.rgb[o + 1] = (g0 + dg * t) as u8;
+                self.rgb[o + 2] = (b0 + db * t) as u8;
+                dx += b.inv_rx;
+            }
+        }
+    }
+
+    /// Edge weights are stepped from the triangle's own first row, `top`, not the band's, so
+    /// rounding does not depend on where bands start.
+    fn tri(&mut self, t: &Tri, top: i32, y0: i32, y1: i32) {
+        let [s0, s1, s2] = t.s;
+        let [c0, c1, c2] = t.c;
+        let (inv_area, min_x, max_x, alpha) = (t.inv_area, t.min_x, t.max_x, t.alpha);
+        // Incremental affine edge derivatives (2 adds per pixel instead of full cross products)
+        let dw0_dx = (s2.1 - s1.1) * inv_area;
+        let dw0_dy = (s1.0 - s2.0) * inv_area;
+        let dw1_dx = (s0.1 - s2.1) * inv_area;
+        let dw1_dy = (s2.0 - s0.0) * inv_area;
+
+        let start_x = (min_x as f32) + 0.5;
+        let start_y = (top as f32) + 0.5;
+        let mut w0_row = edge_fn(s1.0, s1.1, s2.0, s2.1, start_x, start_y) * inv_area;
+        let mut w1_row = edge_fn(s2.0, s2.1, s0.0, s0.1, start_x, start_y) * inv_area;
+
+        let r0 = f32::from(c0.r);
+        let g0 = f32::from(c0.g);
+        let b0 = f32::from(c0.b);
+        let dr1 = f32::from(c1.r) - r0;
+        let dg1 = f32::from(c1.g) - g0;
+        let db1 = f32::from(c1.b) - b0;
+        let dr2 = f32::from(c2.r) - r0;
+        let dg2 = f32::from(c2.g) - g0;
+        let db2 = f32::from(c2.b) - b0;
+        let iz0 = 1.0 / s0.2.max(0.05);
+        let diz1 = 1.0 / s1.2.max(0.05) - iz0;
+        let diz2 = 1.0 / s2.2.max(0.05) - iz0;
+        for _ in top..y0 {
+            w0_row += dw0_dy;
+            w1_row += dw1_dy;
+        }
+        let opaque = alpha >= 0.995;
+
+        if opaque {
+            for py in y0..=y1 {
+                let row_pix = self.row(py);
+                let mut w0 = w0_row;
+                let mut w1 = w1_row;
+                for px in min_x..=max_x {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                        let inv_z = iz0 + w1 * diz1 + w2 * diz2;
+                        let pix_idx = row_pix + (px as usize);
+                        if inv_z > self.zbuf[pix_idx] {
+                            if t.write_z {
+                                self.zbuf[pix_idx] = inv_z;
+                            }
+                            let o = pix_idx * 3;
+                            self.rgb[o] = (r0 + w1 * dr1 + w2 * dr2 + 0.5).clamp(0.0, 255.0) as u8;
+                            self.rgb[o + 1] =
+                                (g0 + w1 * dg1 + w2 * dg2 + 0.5).clamp(0.0, 255.0) as u8;
+                            self.rgb[o + 2] =
+                                (b0 + w1 * db1 + w2 * db2 + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                }
+                w0_row += dw0_dy;
+                w1_row += dw1_dy;
+            }
+        } else {
+            let inv_a = 1.0 - alpha;
+            for py in y0..=y1 {
+                let row_pix = self.row(py);
+                let mut w0 = w0_row;
+                let mut w1 = w1_row;
+                for px in min_x..=max_x {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                        let inv_z = iz0 + w1 * diz1 + w2 * diz2;
+                        let pix_idx = row_pix + (px as usize);
+                        if inv_z > self.zbuf[pix_idx] {
+                            if t.write_z {
+                                self.zbuf[pix_idx] = inv_z;
+                            }
+                            let r = (r0 + w1 * dr1 + w2 * dr2).clamp(0.0, 255.0);
+                            let g = (g0 + w1 * dg1 + w2 * dg2).clamp(0.0, 255.0);
+                            let b = (b0 + w1 * db1 + w2 * db2).clamp(0.0, 255.0);
+                            let o = pix_idx * 3;
+                            self.rgb[o] = (f32::from(self.rgb[o]) * inv_a + r * alpha + 0.5) as u8;
+                            self.rgb[o + 1] =
+                                (f32::from(self.rgb[o + 1]) * inv_a + g * alpha + 0.5) as u8;
+                            self.rgb[o + 2] =
+                                (f32::from(self.rgb[o + 2]) * inv_a + b * alpha + 0.5) as u8;
+                        }
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                }
+                w0_row += dw0_dy;
+                w1_row += dw1_dy;
+            }
+        }
+    }
+
+    fn line(&mut self, l: &Line) {
+        let inv_steps = 1.0 / (l.steps as f32);
+        for i in 0..=l.steps {
+            let t = (i as f32) * inv_steps;
+            let fy = l.y0 + l.dy * t;
+            let iy = fy.floor() as i32;
+            if iy > self.y1 || iy + 1 < self.y0 {
+                continue;
+            }
+            let fx = l.x0 + l.dx * t;
+            let inv_z = l.iza + l.diz * t;
+            let ix = fx.floor() as i32;
+            let frac_x = fx - (ix as f32);
+            let frac_y = fy - (iy as f32);
+            let samples = [
+                (ix, iy, (1.0 - frac_x) * (1.0 - frac_y)),
+                (ix + 1, iy, frac_x * (1.0 - frac_y)),
+                (ix, iy + 1, (1.0 - frac_x) * frac_y),
+                (ix + 1, iy + 1, frac_x * frac_y),
+            ];
+            for (px, py, cov) in samples {
+                if px < self.vp_x0 || px > self.vp_x1 || py < self.y0 || py > self.y1 {
+                    continue;
+                }
+                let pix = self.row(py) + (px as usize);
+                if inv_z > self.zbuf[pix] {
+                    self.blend(pix, l.color, l.alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn splat(&mut self, s: &Splat, y0: i32, y1: i32) {
+        let gauss_lut = gaussian_splat_lut();
+        let inv_r2_max_255 = 255.0 / s.r2_max.max(1e-4);
+        let [cr, cg, cb] = s.rgb;
+        for py in y0..=y1 {
+            let dy = (py as f32) + 0.5 - s.sy;
+            let dy2 = dy * dy;
+            if dy2 >= s.r2_max {
+                continue;
+            }
+            let half_x = (s.r2_max - dy2).sqrt();
+            let x0 = ((s.sx - half_x).floor() as i32).max(self.vp_x0);
+            let x1 = ((s.sx + half_x).ceil() as i32).min(self.vp_x1);
+            let row = self.row(py);
+            let mut dx = (x0 as f32) + 0.5 - s.sx;
+            for px in x0..=x1 {
+                let r2 = dx * dx + dy2;
+                if r2 < s.r2_max {
+                    let pix = row + (px as usize);
+                    if s.iz_test > self.zbuf[pix] {
+                        let g = gauss_lut[((r2 * inv_r2_max_255) as usize).min(255)];
+                        let o = pix * 3;
+                        self.rgb[o] = self.rgb[o].saturating_add((cr * g) as u8);
+                        self.rgb[o + 1] = self.rgb[o + 1].saturating_add((cg * g) as u8);
+                        self.rgb[o + 2] = self.rgb[o + 2].saturating_add((cb * g) as u8);
+                    }
+                }
+                dx += 1.0;
+            }
+        }
+    }
+
+    fn sphere(&mut self, s: &Sphere, y0: i32, y1: i32) {
+        for py in y0..=y1 {
+            let dy = (py as f32) + 0.5 - s.sy;
+            let row = self.row(py);
+            for px in s.x0..=s.x1 {
+                let dx = (px as f32) + 0.5 - s.sx;
+                let cov = (s.px_r + 0.7 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov <= 0.004 {
+                    continue;
+                }
+                let pix = row + (px as usize);
+                if s.iz <= self.zbuf[pix] {
+                    continue;
+                }
+                if cov > 0.5 {
+                    self.zbuf[pix] = s.iz;
+                }
+                // Simple fake-sphere hemisphere lighting in screen space (light upper-left)
+                let nx = (dx / s.px_r).clamp(-1.0, 1.0);
+                let ny = -(dy / s.px_r).clamp(-1.0, 1.0);
+                let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                let diff = (nx * -0.45 + ny * 0.55 + nz * 0.70).max(0.0);
+                let spec = diff.powi(8) * 0.45;
+                let shade = 0.45 + 0.65 * diff;
+                let lit = |c: u8| (f32::from(c) * shade + 255.0 * spec).clamp(0.0, 255.0) as u8;
+                let c = Rgb8::new(lit(s.color.r), lit(s.color.g), lit(s.color.b));
+                self.blend(pix, c, cov);
+            }
+        }
+    }
+}
+
 /// Depth-buffered 3D scientific canvas wrapping `FrameBuffer`.
 pub struct Canvas3D {
-    /// Underlying RGB24 framebuffer.
-    pub fb: FrameBuffer,
+    /// Underlying RGB24 framebuffer. Reach it through [`Canvas3D::fb`], which draws queued shapes.
+    fb: FrameBuffer,
     /// Per-pixel screen-space affine reciprocal depth buffer (`1 / z_cam`, `0.0` = far/empty).
     ///
     /// Storing `1 / z` instead of linear `z` makes depth interpolation mathematically exact
     /// across arbitrarily large perspective-projected triangles (zero floor-slab depth warp).
-    pub zbuf: Vec<f32>,
+    zbuf: Vec<f32>,
+    /// Shapes waiting to be drawn, in draw order.
+    queued: Vec<Queued>,
+    /// Rough number of pixels the queued shapes touch.
+    queued_cost: i64,
+    /// Most threads [`Canvas3D::flush`] may use.
+    threads: usize,
     /// Active 3D viewport X origin.
     pub vp_x: i32,
     /// Active 3D viewport Y origin.
@@ -260,7 +609,7 @@ impl Canvas3D {
     /// Create a new studio-lit 3D canvas with atmospheric dark vignette background.
     #[must_use]
     pub fn new(width: u32, height: u32, palette: PaletteKind, camera: OrbitCamera) -> Self {
-        let mut fb = FrameBuffer::new(width, height, tokens::CHASSIS);
+        let fb = FrameBuffer::new(width, height, tokens::CHASSIS);
         let status_h = 38;
         let footer_h = 28;
         let vp_x = 0;
@@ -279,35 +628,15 @@ impl Canvas3D {
             PaletteKind::Mono => (Rgb8::new(0x13, 0x13, 0x13), Rgb8::new(0x07, 0x07, 0x07)),
         };
 
-        let w_us = width as usize;
-        let dr = f32::from(c_outer.r) - f32::from(c_inner.r);
-        let dg = f32::from(c_outer.g) - f32::from(c_inner.g);
-        let db = f32::from(c_outer.b) - f32::from(c_inner.b);
-        let r0 = f32::from(c_inner.r) + 0.5;
-        let g0 = f32::from(c_inner.g) + 0.5;
-        let b0 = f32::from(c_inner.b) + 0.5;
-
-        for py in vp_y..(vp_y + vp_h) {
-            let dy = ((py as f32) - cy) * inv_ry;
-            let dy2 = dy * dy;
-            let row_off = (py as usize) * w_us * 3;
-            let mut dx = ((vp_x as f32) - cx) * inv_rx;
-            for px in vp_x..(vp_x + vp_w) {
-                let t = (dx * dx + dy2).min(1.0);
-                let o = row_off + (px as usize) * 3;
-                fb.rgb[o] = (r0 + dr * t) as u8;
-                fb.rgb[o + 1] = (g0 + dg * t) as u8;
-                fb.rgb[o + 2] = (b0 + db * t) as u8;
-                dx += inv_rx;
-            }
-        }
-
         let cam = camera.basis(vp_x, vp_y, vp_w, vp_h);
         let zbuf = vec![0.0_f32; (width as usize).saturating_mul(height as usize)];
 
-        Self {
+        let mut canvas = Self {
             fb,
             zbuf,
+            queued: Vec::new(),
+            queued_cost: 0,
+            threads: raster_threads(),
             vp_x,
             vp_y,
             vp_w,
@@ -315,13 +644,95 @@ impl Canvas3D {
             cam,
             light_dir: Vec3::new(-0.48, -0.45, 0.75).normalize(),
             fill_dir: Vec3::new(0.65, 0.40, 0.35).normalize(),
-        }
+        };
+        canvas.queue(
+            vp_y,
+            vp_y + vp_h - 1,
+            i64::from(vp_w) * i64::from(vp_h),
+            Shape::Backdrop(Backdrop {
+                cx,
+                cy,
+                inv_rx,
+                inv_ry,
+                inner: c_inner,
+                outer: c_outer,
+            }),
+        );
+        canvas
     }
 
     /// Consume the canvas and return the rendered `FrameBuffer`.
     #[must_use]
-    pub fn into_framebuffer(self) -> FrameBuffer {
+    pub fn into_framebuffer(mut self) -> FrameBuffer {
+        self.flush();
         self.fb
+    }
+
+    /// Draw everything queued so far and return the framebuffer for 2D drawing on top.
+    pub fn fb(&mut self) -> &mut FrameBuffer {
+        self.flush();
+        &mut self.fb
+    }
+
+    fn queue(&mut self, y0: i32, y1: i32, cost: i64, shape: Shape) {
+        if y0 <= y1 {
+            self.queued_cost = self.queued_cost.saturating_add(cost);
+            self.queued.push(Queued { y0, y1, shape });
+        }
+    }
+
+    /// Draw all queued shapes.
+    ///
+    /// The viewport is cut into horizontal bands. Each band replays every shape that touches it
+    /// in the original order, so a pixel sees the same operations whatever the thread count and
+    /// the image is bit-identical.
+    fn flush(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let shapes = std::mem::take(&mut self.queued);
+        let cost = std::mem::take(&mut self.queued_cost);
+        let w = self.fb.width as usize;
+        let h = self.vp_h.max(1) as usize;
+        let (vp_x0, vp_x1) = (self.vp_x, self.vp_x + self.vp_w - 1);
+        let threads = if cost < MIN_PARALLEL_COST {
+            1
+        } else {
+            self.threads.clamp(1, h)
+        };
+        let band_h = if threads == 1 {
+            h
+        } else {
+            h.div_ceil(threads * BANDS_PER_THREAD)
+        };
+        let first = self.vp_y as usize * w;
+        let mut work: Vec<Vec<Band<'_>>> = (0..threads).map(|_| Vec::new()).collect();
+        let rgb = self.fb.rgb[first * 3..(first + h * w) * 3].chunks_mut(band_h * w * 3);
+        let depth = self.zbuf[first..first + h * w].chunks_mut(band_h * w);
+        for (i, (rgb, zbuf)) in rgb.zip(depth).enumerate() {
+            let y0 = self.vp_y + (i * band_h) as i32;
+            let rows = (zbuf.len() / w) as i32;
+            work[i % threads].push(Band {
+                y0,
+                y1: y0 + rows - 1,
+                w,
+                vp_x0,
+                vp_x1,
+                rgb,
+                zbuf,
+            });
+        }
+        let shapes = &shapes;
+        std::thread::scope(|scope| {
+            let mut work = work.into_iter();
+            let own = work.next();
+            for bands in work {
+                scope.spawn(move || draw_bands(bands, shapes));
+            }
+            if let Some(bands) = own {
+                draw_bands(bands, shapes);
+            }
+        });
     }
 
     /// Project a world point onto screen space `(sx, sy, depth)`.
@@ -486,7 +897,7 @@ impl Canvas3D {
         }
     }
 
-    /// Fast incremental-affine Z-buffered triangle rasterizer (opaque or alpha blended).
+    /// Queue a Z-buffered triangle (opaque or alpha blended).
     #[allow(clippy::too_many_arguments)]
     fn raster_tri_z(
         &mut self,
@@ -503,8 +914,6 @@ impl Canvas3D {
         if !area.is_finite() || area.abs() < 0.05 {
             return;
         }
-        let inv_area = 1.0 / area;
-
         let min_x = (s0.0.min(s1.0).min(s2.0).floor() as i32).max(self.vp_x);
         let max_x = (s0.0.max(s1.0).max(s2.0).ceil() as i32).min(self.vp_x + self.vp_w - 1);
         let min_y = (s0.1.min(s1.1).min(s2.1).floor() as i32).max(self.vp_y);
@@ -512,97 +921,21 @@ impl Canvas3D {
         if min_x > max_x || min_y > max_y {
             return;
         }
-
-        // Incremental affine edge derivatives (2 adds per pixel instead of full cross products)
-        let dw0_dx = (s2.1 - s1.1) * inv_area;
-        let dw0_dy = (s1.0 - s2.0) * inv_area;
-        let dw1_dx = (s0.1 - s2.1) * inv_area;
-        let dw1_dy = (s2.0 - s0.0) * inv_area;
-
-        let start_x = (min_x as f32) + 0.5;
-        let start_y = (min_y as f32) + 0.5;
-        let mut w0_row = edge_fn(s1.0, s1.1, s2.0, s2.1, start_x, start_y) * inv_area;
-        let mut w1_row = edge_fn(s2.0, s2.1, s0.0, s0.1, start_x, start_y) * inv_area;
-
-        let r0 = f32::from(c0.r);
-        let g0 = f32::from(c0.g);
-        let b0 = f32::from(c0.b);
-        let dr1 = f32::from(c1.r) - r0;
-        let dg1 = f32::from(c1.g) - g0;
-        let db1 = f32::from(c1.b) - b0;
-        let dr2 = f32::from(c2.r) - r0;
-        let dg2 = f32::from(c2.g) - g0;
-        let db2 = f32::from(c2.b) - b0;
-        let iz0 = 1.0 / s0.2.max(0.05);
-        let diz1 = 1.0 / s1.2.max(0.05) - iz0;
-        let diz2 = 1.0 / s2.2.max(0.05) - iz0;
-
-        let fb_w = self.fb.width as usize;
-        let opaque = alpha >= 0.995;
-
-        if opaque {
-            for py in min_y..=max_y {
-                let row_pix = (py as usize) * fb_w;
-                let mut w0 = w0_row;
-                let mut w1 = w1_row;
-                for px in min_x..=max_x {
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                        let inv_z = iz0 + w1 * diz1 + w2 * diz2;
-                        let pix_idx = row_pix + (px as usize);
-                        if inv_z > self.zbuf[pix_idx] {
-                            if write_z {
-                                self.zbuf[pix_idx] = inv_z;
-                            }
-                            let o = pix_idx * 3;
-                            self.fb.rgb[o] =
-                                (r0 + w1 * dr1 + w2 * dr2 + 0.5).clamp(0.0, 255.0) as u8;
-                            self.fb.rgb[o + 1] =
-                                (g0 + w1 * dg1 + w2 * dg2 + 0.5).clamp(0.0, 255.0) as u8;
-                            self.fb.rgb[o + 2] =
-                                (b0 + w1 * db1 + w2 * db2 + 0.5).clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                    w0 += dw0_dx;
-                    w1 += dw1_dx;
-                }
-                w0_row += dw0_dy;
-                w1_row += dw1_dy;
-            }
-        } else {
-            let inv_a = 1.0 - alpha;
-            for py in min_y..=max_y {
-                let row_pix = (py as usize) * fb_w;
-                let mut w0 = w0_row;
-                let mut w1 = w1_row;
-                for px in min_x..=max_x {
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                        let inv_z = iz0 + w1 * diz1 + w2 * diz2;
-                        let pix_idx = row_pix + (px as usize);
-                        if inv_z > self.zbuf[pix_idx] {
-                            if write_z {
-                                self.zbuf[pix_idx] = inv_z;
-                            }
-                            let r = (r0 + w1 * dr1 + w2 * dr2).clamp(0.0, 255.0);
-                            let g = (g0 + w1 * dg1 + w2 * dg2).clamp(0.0, 255.0);
-                            let b = (b0 + w1 * db1 + w2 * db2).clamp(0.0, 255.0);
-                            let o = pix_idx * 3;
-                            self.fb.rgb[o] =
-                                (f32::from(self.fb.rgb[o]) * inv_a + r * alpha + 0.5) as u8;
-                            self.fb.rgb[o + 1] =
-                                (f32::from(self.fb.rgb[o + 1]) * inv_a + g * alpha + 0.5) as u8;
-                            self.fb.rgb[o + 2] =
-                                (f32::from(self.fb.rgb[o + 2]) * inv_a + b * alpha + 0.5) as u8;
-                        }
-                    }
-                    w0 += dw0_dx;
-                    w1 += dw1_dx;
-                }
-                w0_row += dw0_dy;
-                w1_row += dw1_dy;
-            }
-        }
+        let cost = i64::from(max_x - min_x + 1) * i64::from(max_y - min_y + 1);
+        self.queue(
+            min_y,
+            max_y,
+            cost,
+            Shape::Tri(Tri {
+                s: [s0, s1, s2],
+                c: [c0, c1, c2],
+                inv_area: 1.0 / area,
+                min_x,
+                max_x,
+                alpha,
+                write_z,
+            }),
+        );
     }
 
     /// Draw a depth-tested anti-aliased 3D line segment with configurable Z bias.
@@ -635,40 +968,24 @@ impl Canvas3D {
         let dx = x1 - x0;
         let dy = y1 - y0;
         let steps = (dx.abs().max(dy.abs()).ceil().clamp(1.0, 4096.0)) as i32;
-        let inv_steps = 1.0 / (steps as f32);
-        let fb_w = self.fb.width as usize;
-
-        for i in 0..=steps {
-            let t = (i as f32) * inv_steps;
-            let fx = x0 + dx * t;
-            let fy = y0 + dy * t;
-            let inv_z = iza + (izb - iza) * t;
-
-            let ix = fx.floor() as i32;
-            let iy = fy.floor() as i32;
-            let frac_x = fx - (ix as f32);
-            let frac_y = fy - (iy as f32);
-
-            let samples = [
-                (ix, iy, (1.0 - frac_x) * (1.0 - frac_y)),
-                (ix + 1, iy, frac_x * (1.0 - frac_y)),
-                (ix, iy + 1, (1.0 - frac_x) * frac_y),
-                (ix + 1, iy + 1, frac_x * frac_y),
-            ];
-            for (px, py, cov) in samples {
-                if px < self.vp_x
-                    || py < self.vp_y
-                    || px >= self.vp_x + self.vp_w
-                    || py >= self.vp_y + self.vp_h
-                {
-                    continue;
-                }
-                let pix_idx = (py as usize) * fb_w + (px as usize);
-                if inv_z > self.zbuf[pix_idx] {
-                    self.fb.blend_px(px, py, color, alpha * cov);
-                }
-            }
-        }
+        let y_min = (y0.min(y1).floor() as i32).max(self.vp_y);
+        let y_max = (y0.max(y1).floor() as i32 + 1).min(self.vp_y + self.vp_h - 1);
+        self.queue(
+            y_min,
+            y_max,
+            i64::from(steps) * 4,
+            Shape::Line(Line {
+                x0,
+                y0,
+                dx,
+                dy,
+                iza,
+                diz: izb - iza,
+                steps,
+                color,
+                alpha,
+            }),
+        );
     }
 
     /// Draw a slightly thicker (2 px) glowing depth-tested 3D line for key trajectories & rays.
@@ -701,47 +1018,22 @@ impl Canvas3D {
             return;
         }
 
-        let r2_max = px_r * px_r;
-        let inv_r2_max_255 = 255.0 / r2_max.max(1e-4);
-        let gauss_lut = gaussian_splat_lut();
-        let cr = f32::from(color.r) * intensity;
-        let cg = f32::from(color.g) * intensity;
-        let cb = f32::from(color.b) * intensity;
-        let iz_test = 1.0 / (depth - 0.12).max(0.05);
-        let fb_w = self.fb.width as usize;
-        let vp_x0 = self.vp_x;
-        let vp_x1 = self.vp_x + self.vp_w - 1;
-
-        for py in y0..=y1 {
-            let dy = (py as f32) + 0.5 - sy;
-            let dy2 = dy * dy;
-            if dy2 >= r2_max {
-                continue;
-            }
-            let half_x = (r2_max - dy2).sqrt();
-            let x0 = ((sx - half_x).floor() as i32).max(vp_x0);
-            let x1 = ((sx + half_x).ceil() as i32).min(vp_x1);
-            if x0 > x1 {
-                continue;
-            }
-            let row_pix = (py as usize) * fb_w;
-            let mut dx = (x0 as f32) + 0.5 - sx;
-            for px in x0..=x1 {
-                let r2 = dx * dx + dy2;
-                if r2 < r2_max {
-                    let pix_idx = row_pix + (px as usize);
-                    if iz_test > self.zbuf[pix_idx] {
-                        let lut_idx = ((r2 * inv_r2_max_255) as usize).min(255);
-                        let g = gauss_lut[lut_idx];
-                        let o = pix_idx * 3;
-                        self.fb.rgb[o] = self.fb.rgb[o].saturating_add((cr * g) as u8);
-                        self.fb.rgb[o + 1] = self.fb.rgb[o + 1].saturating_add((cg * g) as u8);
-                        self.fb.rgb[o + 2] = self.fb.rgb[o + 2].saturating_add((cb * g) as u8);
-                    }
-                }
-                dx += 1.0;
-            }
-        }
+        self.queue(
+            y0,
+            y1,
+            i64::from(y1 - y0 + 1).pow(2),
+            Shape::Splat(Splat {
+                sx,
+                sy,
+                r2_max: px_r * px_r,
+                rgb: [
+                    f32::from(color.r) * intensity,
+                    f32::from(color.g) * intensity,
+                    f32::from(color.b) * intensity,
+                ],
+                iz_test: 1.0 / (depth - 0.12).max(0.05),
+            }),
+        );
     }
 
     /// Draw a perspective-scaled depth-tested 3D sphere beacon with specular studio shading & halo.
@@ -764,41 +1056,20 @@ impl Canvas3D {
         let x1 = (sx.ceil() as i32 + r_i).min(self.vp_x + self.vp_w - 1);
         let y0 = (sy.floor() as i32 - r_i).max(self.vp_y);
         let y1 = (sy.ceil() as i32 + r_i).min(self.vp_y + self.vp_h - 1);
-        let fb_w = self.fb.width as usize;
-
-        let iz_sphere = 1.0 / (depth - 0.04).max(0.05);
-        for py in y0..=y1 {
-            let dy = (py as f32) + 0.5 - sy;
-            let row_pix = (py as usize) * fb_w;
-            for px in x0..=x1 {
-                let dx = (px as f32) + 0.5 - sx;
-                let dist = dx.hypot(dy);
-                let cov = (px_r + 0.7 - dist).clamp(0.0, 1.0);
-                if cov <= 0.004 {
-                    continue;
-                }
-                let pix_idx = row_pix + (px as usize);
-                if iz_sphere <= self.zbuf[pix_idx] {
-                    continue;
-                }
-                if cov > 0.5 {
-                    self.zbuf[pix_idx] = iz_sphere;
-                }
-                // Simple fake-sphere hemisphere lighting in screen space (light upper-left)
-                let nx = (dx / px_r).clamp(-1.0, 1.0);
-                let ny = -(dy / px_r).clamp(-1.0, 1.0);
-                let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
-                let diff = (nx * -0.45 + ny * 0.55 + nz * 0.70).max(0.0);
-                let spec = diff.powi(8) * 0.45;
-                let shade = 0.45 + 0.65 * diff;
-                let lit = Rgb8::new(
-                    (f32::from(color.r) * shade + 255.0 * spec).clamp(0.0, 255.0) as u8,
-                    (f32::from(color.g) * shade + 255.0 * spec).clamp(0.0, 255.0) as u8,
-                    (f32::from(color.b) * shade + 255.0 * spec).clamp(0.0, 255.0) as u8,
-                );
-                self.fb.blend_px(px, py, lit, cov);
-            }
-        }
+        self.queue(
+            y0,
+            y1,
+            i64::from(y1 - y0 + 1).pow(2) * 4,
+            Shape::Sphere(Sphere {
+                sx,
+                sy,
+                px_r,
+                x0,
+                x1,
+                color,
+                iz: 1.0 / (depth - 0.04).max(0.05),
+            }),
+        );
     }
 
     /// Draw a clean architectural 3D room shell (`[0..rx] x [0..ry] x [0..rz]`) centered at origin.
@@ -927,13 +1198,13 @@ impl Canvas3D {
             ax
         };
         let attach_y = (card_y as f32) + (card_h as f32) * 0.5;
-        self.fb
+        self.fb()
             .draw_line_aa(ax, ay, attach_x, attach_y, 1.1, accent, 0.72);
-        self.fb.fill_circle_aa(ax, ay, 3.0, accent, 0.95);
-        self.fb
+        self.fb().fill_circle_aa(ax, ay, 3.0, accent, 0.95);
+        self.fb()
             .fill_circle_aa(ax, ay, 1.3, tokens::CLIPPED_PEAK, 0.95);
 
-        self.fb.fill_rounded_rect_aa(
+        self.fb().fill_rounded_rect_aa(
             card_x,
             card_y,
             card_w,
@@ -943,9 +1214,9 @@ impl Canvas3D {
             0.88,
             Some((Rgb8::new(0x36, 0x45, 0x59), 0.88)),
         );
-        self.fb
+        self.fb()
             .fill_rect(card_x + 1, card_y + 3, 2, card_h - 6, accent);
-        self.fb.draw_text_aa(
+        self.fb().draw_text_aa(
             (card_x + 9) as f32,
             (card_y + 5) as f32,
             title,
@@ -955,7 +1226,7 @@ impl Canvas3D {
             0.97,
         );
         if let Some(sub) = subtitle {
-            self.fb.draw_text_aa(
+            self.fb().draw_text_aa(
                 (card_x + 9) as f32,
                 (card_y + 18) as f32,
                 sub,
@@ -1009,14 +1280,14 @@ impl Canvas3D {
             let r = (28.0 - 7.0 * t).round() as u8;
             let g = (33.0 - 8.0 * t).round() as u8;
             let b = (40.0 - 9.0 * t).round() as u8;
-            self.fb.hline(0, w - 1, y, Rgb8::new(r, g, b));
+            self.fb().hline(0, w - 1, y, Rgb8::new(r, g, b));
         }
-        self.fb.hline(0, w - 1, 0, Rgb8::new(0x2A, 0x32, 0x3F));
-        self.fb.hline(0, w - 1, status_h - 1, bezel);
+        self.fb().hline(0, w - 1, 0, Rgb8::new(0x2A, 0x32, 0x3F));
+        self.fb().hline(0, w - 1, status_h - 1, bezel);
 
         let mut cur_x = 14.0_f32;
         if w >= 920 {
-            self.fb.draw_text_aa(
+            self.fb().draw_text_aa(
                 cur_x,
                 13.0,
                 "SEEFI 3D",
@@ -1026,7 +1297,7 @@ impl Canvas3D {
                 0.96,
             );
             cur_x += measure_text("SEEFI 3D", 11.2) + 10.0;
-            self.fb
+            self.fb()
                 .vline_alpha(cur_x as i32, 11, 27, tokens::TEXT_MUTED, 0.30);
             cur_x += 11.0;
         }
@@ -1034,7 +1305,7 @@ impl Canvas3D {
         // Provenance pill
         let prov = source.badge();
         let prov_w = (measure_text(prov, 10.0) + 16.0).round() as i32;
-        self.fb.fill_rounded_rect_aa(
+        self.fb().fill_rounded_rect_aa(
             cur_x as i32,
             8,
             prov_w,
@@ -1044,7 +1315,7 @@ impl Canvas3D {
             0.95,
             Some((prov_border, 0.90)),
         );
-        self.fb.draw_text_aa(
+        self.fb().draw_text_aa(
             cur_x + 8.0,
             14.0,
             prov,
@@ -1057,7 +1328,7 @@ impl Canvas3D {
 
         // Mode pill
         let mode_w = (measure_text(mode_badge, 10.0) + 16.0).round() as i32;
-        self.fb.fill_rounded_rect_aa(
+        self.fb().fill_rounded_rect_aa(
             cur_x as i32,
             8,
             mode_w,
@@ -1067,7 +1338,7 @@ impl Canvas3D {
             0.95,
             Some((accent, 0.90)),
         );
-        self.fb
+        self.fb()
             .draw_text_aa(cur_x + 8.0, 14.0, mode_badge, 10.0, 1.25, accent, 0.98);
         cur_x += (mode_w as f32) + 12.0;
 
@@ -1076,11 +1347,11 @@ impl Canvas3D {
         let ctrl_w = (measure_text(ctrl_lbl, 9.2) + 16.0).round() as i32;
         let ctrl_x = w - 12 - ctrl_w;
         if (cur_x + measure_text(telemetry, 10.0) + 16.0) < (ctrl_x as f32) {
-            self.fb
+            self.fb()
                 .draw_text_aa(cur_x, 14.0, telemetry, 10.0, 1.15, tokens::TEXT_MUTED, 0.95);
         }
         if ctrl_x > (cur_x as i32) + 8 {
-            self.fb.fill_rounded_rect_aa(
+            self.fb().fill_rounded_rect_aa(
                 ctrl_x,
                 8,
                 ctrl_w,
@@ -1090,7 +1361,7 @@ impl Canvas3D {
                 0.95,
                 Some((bezel, 0.90)),
             );
-            self.fb.draw_text_aa(
+            self.fb().draw_text_aa(
                 (ctrl_x as f32) + 8.0,
                 14.4,
                 ctrl_lbl,
@@ -1111,7 +1382,7 @@ impl Canvas3D {
         let cbar_y = self.vp_y + (self.vp_h - cbar_h) / 2;
         let lut = PaletteLut::cached(palette);
 
-        self.fb.fill_rounded_rect_aa(
+        self.fb().fill_rounded_rect_aa(
             cbar_x - 10,
             cbar_y - 24,
             72,
@@ -1121,7 +1392,7 @@ impl Canvas3D {
             0.76,
             Some((bezel, 0.72)),
         );
-        self.fb.draw_text_aa(
+        self.fb().draw_text_aa(
             (cbar_x - 2) as f32,
             (cbar_y - 16) as f32,
             colorbar_title,
@@ -1133,20 +1404,20 @@ impl Canvas3D {
         for dy in 0..cbar_h {
             let v = 1.0 - (dy as f32) / ((cbar_h - 1).max(1) as f32);
             let c = lut.sample(v);
-            self.fb.hline(cbar_x, cbar_x + cbar_w - 1, cbar_y + dy, c);
+            self.fb().hline(cbar_x, cbar_x + cbar_w - 1, cbar_y + dy, c);
         }
-        self.fb
+        self.fb()
             .stroke_rect(cbar_x - 1, cbar_y - 1, cbar_w + 2, cbar_h + 2, bezel);
         for (idx, lbl) in colorbar_ticks.iter().enumerate() {
             let frac = (idx as f32) / 4.0;
             let ty = cbar_y + (frac * ((cbar_h - 1) as f32)).round() as i32;
-            self.fb.hline(
+            self.fb().hline(
                 cbar_x + cbar_w + 1,
                 cbar_x + cbar_w + 4,
                 ty,
                 tokens::TEXT_MUTED,
             );
-            self.fb.draw_text_aa(
+            self.fb().draw_text_aa(
                 (cbar_x + cbar_w + 7) as f32,
                 (ty as f32 - 4.5).clamp(cbar_y as f32, (cbar_y + cbar_h - 9) as f32),
                 lbl,
@@ -1158,9 +1429,10 @@ impl Canvas3D {
         }
 
         // Bottom anodized footer bar (hide right tagline on narrow viewports so text never collides)
-        self.fb.fill_rect(0, footer_y, w, footer_h, tokens::BAR_BG);
-        self.fb.hline(0, w - 1, footer_y, bezel);
-        self.fb.draw_text_aa(
+        self.fb()
+            .fill_rect(0, footer_y, w, footer_h, tokens::BAR_BG);
+        self.fb().hline(0, w - 1, footer_y, bezel);
+        self.fb().draw_text_aa(
             14.0,
             (footer_y + 9) as f32,
             footer_left,
@@ -1172,7 +1444,7 @@ impl Canvas3D {
         let left_w = measure_text(footer_left, 9.5);
         let right_w = measure_text(footer_right, 9.5);
         if 14.0 + left_w + 18.0 + right_w < (w - 14) as f32 {
-            self.fb.draw_text_right_aa(
+            self.fb().draw_text_right_aa(
                 (w - 14) as f32,
                 (footer_y + 9) as f32,
                 footer_right,
@@ -1190,7 +1462,7 @@ impl Canvas3D {
         let box_y = self.vp_y + self.vp_h - 86;
         let box_w = 112;
         let box_h = 74;
-        self.fb.fill_rounded_rect_aa(
+        self.fb().fill_rounded_rect_aa(
             box_x,
             box_y,
             box_w,
@@ -1237,7 +1509,7 @@ impl Canvas3D {
         for (dir, lbl, col, (ox, oy)) in axes {
             let sx = dir.dot(self.cam.right) * arm;
             let sy = -dir.dot(self.cam.up) * arm;
-            self.fb.draw_line_aa(
+            self.fb().draw_line_aa(
                 origin_x,
                 origin_y,
                 origin_x + sx,
@@ -1246,7 +1518,7 @@ impl Canvas3D {
                 col,
                 0.92,
             );
-            self.fb.draw_text_aa(
+            self.fb().draw_text_aa(
                 origin_x + sx + ox,
                 origin_y + sy + oy,
                 lbl,
@@ -1256,7 +1528,7 @@ impl Canvas3D {
                 0.94,
             );
         }
-        self.fb
+        self.fb()
             .fill_circle_aa(origin_x, origin_y, 2.3, tokens::TEXT_PRIMARY, 0.92);
     }
 }
@@ -1603,6 +1875,40 @@ mod tests {
     use crate::scene_rti::{Rti3DConfig, render_canonical_rti_3d};
 
     #[test]
+    fn image_does_not_depend_on_thread_count() {
+        let draw = |threads: usize| {
+            let mut c = Canvas3D::new(400, 301, PaletteKind::RadioLight, OrbitCamera::default());
+            c.threads = threads;
+            let mut seed = 7_u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 16_777_216.0
+            };
+            for i in 0..600 {
+                let mut p = || Vec3::new(next() * 8.0 - 4.0, next() * 8.0 - 4.0, next() * 3.0);
+                let (a, b, d, e) = (p(), p(), p(), p());
+                let col = |v: Vec3| Rgb8::new((v.x * 60.0) as u8, (v.z * 80.0) as u8, 160);
+                match i % 5 {
+                    0 => c.draw_tri_lit(a, col(a), b, col(b), d, col(d), 0.7, 0.4),
+                    1 => c.draw_line_3d_thick(a, b, col(d), 0.8, 0.02),
+                    2 => c.draw_quad_alpha(a, b, d, e, col(a), 0.35),
+                    3 => c.draw_volumetric_splat(a, 1.2, col(b), 0.4),
+                    _ => c.draw_sphere_3d(a, 0.3, col(b), 0.5),
+                }
+                if i == 300 {
+                    c.fb().fill_rect(20, 60, 90, 40, Rgb8::new(9, 9, 9));
+                }
+            }
+            assert!(threads == 1 || c.queued_cost > super::MIN_PARALLEL_COST);
+            c.into_framebuffer()
+        };
+        let one = draw(1);
+        for threads in [2, 3, 8, 64, 1000] {
+            assert!(draw(threads) == one, "{threads} threads changed the image");
+        }
+    }
+
+    #[test]
     fn small_viewport_320x240_and_nan_inputs_do_not_panic() {
         let cam = OrbitCamera::default();
         let mut canvas = Canvas3D::new(320, 240, PaletteKind::RadioLight, cam);
@@ -1621,8 +1927,8 @@ mod tests {
             Some("SUBTITLE"),
             Rgb8::new(0x38, 0xD6, 0xFF),
         );
-        let _ = draw_mode_dock(&mut canvas.fb, 2, PaletteKind::RadioLight);
-        draw_universal_help_overlay(&mut canvas.fb, 2, PaletteKind::RadioLight);
+        let _ = draw_mode_dock(canvas.fb(), 2, PaletteKind::RadioLight);
+        draw_universal_help_overlay(canvas.fb(), 2, PaletteKind::RadioLight);
 
         let (_, fb) = render_canonical_rti_3d(Rti3DConfig {
             width: 320,

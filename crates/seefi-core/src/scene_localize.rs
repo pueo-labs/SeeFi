@@ -283,7 +283,7 @@ pub fn render_emitters_3d(
         let cy = (ry + rose_size / 2) as f32;
         let r_max = (rose_size as f32) * 0.42;
 
-        canvas.fb.fill_rounded_rect_aa(
+        canvas.fb().fill_rounded_rect_aa(
             rx - 10,
             ry - 24,
             rose_size + 20,
@@ -293,7 +293,7 @@ pub fn render_emitters_3d(
             0.88,
             Some((Rgb8::new(0x2F, 0x3C, 0x4E), 0.88)),
         );
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             rx as f32,
             (ry - 16) as f32,
             "MUSIC AoA SPECTRUM (dB)",
@@ -305,7 +305,7 @@ pub fn render_emitters_3d(
 
         // Concentric polar rings & crosshair axes
         for frac in [0.33_f32, 0.66, 1.0] {
-            canvas.fb.draw_circle_ring_aa(
+            canvas.fb().draw_circle_ring_aa(
                 cx,
                 cy,
                 r_max * frac,
@@ -314,14 +314,14 @@ pub fn render_emitters_3d(
                 0.85,
             );
         }
-        canvas.fb.hline_alpha(
+        canvas.fb().hline_alpha(
             (cx - r_max) as i32,
             (cx + r_max) as i32,
             cy as i32,
             Rgb8::new(0x28, 0x38, 0x4E),
             0.65,
         );
-        canvas.fb.vline_alpha(
+        canvas.fb().vline_alpha(
             cx as i32,
             (cy - r_max) as i32,
             (cy + r_max) as i32,
@@ -342,12 +342,12 @@ pub fn render_emitters_3d(
             let x1 = cx + r_max * v1 * a1.cos();
             let y1 = cy - r_max * v1 * a1.sin();
             let col = lut.sample(0.28 + 0.72 * v0.max(v1));
-            canvas.fb.draw_line_aa(x0, y0, x1, y1, 1.6, col, 0.95);
+            canvas.fb().draw_line_aa(x0, y0, x1, y1, 1.6, col, 0.95);
         }
         // Highlight detected MUSIC peak bearings
         for &b_deg in &frame.music.peak_bearings_deg {
             let rad = b_deg.to_radians();
-            canvas.fb.draw_line_aa(
+            canvas.fb().draw_line_aa(
                 cx,
                 cy,
                 cx + r_max * rad.cos(),
@@ -356,7 +356,7 @@ pub fn render_emitters_3d(
                 accent,
                 0.78,
             );
-            canvas.fb.fill_circle_aa(
+            canvas.fb().fill_circle_aa(
                 cx + r_max * rad.cos(),
                 cy - r_max * rad.sin(),
                 2.8,
@@ -364,7 +364,7 @@ pub fn render_emitters_3d(
                 0.96,
             );
         }
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             cx + r_max + 4.0,
             cy - 4.0,
             "0",
@@ -373,7 +373,7 @@ pub fn render_emitters_3d(
             tokens::TEXT_MUTED,
             0.82,
         );
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             cx - 6.0,
             cy - r_max - 11.0,
             "90",

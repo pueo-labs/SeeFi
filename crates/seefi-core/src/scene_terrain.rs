@@ -60,6 +60,17 @@ pub fn render_terrain_3d(
     timeline: &SpectrumTimeline,
     config: Terrain3DConfig,
 ) -> Result<FrameBuffer, CoreError> {
+    render_terrain_3d_with(timeline, &WindowSummary::from_timeline(timeline), config)
+}
+
+/// Like [`render_terrain_3d`], with a summary the caller kept from an earlier frame.
+///
+/// The summary must describe this timeline as it is now.
+pub fn render_terrain_3d_with(
+    timeline: &SpectrumTimeline,
+    summary: &WindowSummary,
+    config: Terrain3DConfig,
+) -> Result<FrameBuffer, CoreError> {
     if config.width < 320 || config.height < 240 {
         return Err(CoreError::Render(
             "3D viewport must be at least 320x240 pixels".to_owned(),
@@ -525,22 +536,22 @@ pub fn render_terrain_3d(
     // -------------------------------------------------------------------------
     // 3. 3D AXIS LABELS ALONG FRONT FREQUENCY EDGE & TIME EDGE
     // -------------------------------------------------------------------------
-    let summary = WindowSummary::from_timeline(timeline);
     if let Some(range) = summary.range {
         let lo_mhz = (range.low().as_hz() as f64) / 1_000_000.0;
         let span_mhz = (range.span().as_hz() as f64) / 1_000_000.0;
+        let digits = crate::render::mhz_decimals(span_mhz * 1e6 / 4.0, 0);
         for step in 0..=4 {
             let frac = (step as f32) / 4.0;
             let x = -hx + frac * 2.0 * hx;
             let mhz = lo_mhz + f64::from(frac) * span_mhz;
             let lbl = if step == 0 || step == 4 {
-                format!("{mhz:.0} MHz")
+                format!("{mhz:.digits$} MHz")
             } else {
-                format!("{mhz:.0}")
+                format!("{mhz:.digits$}")
             };
             if let Some((sx, sy, _)) = canvas.project(Vec3::new(x, -hy - 0.28, -0.18)) {
                 let tw = measure_text(&lbl, 9.5);
-                canvas.fb.draw_text_aa(
+                canvas.fb().draw_text_aa(
                     sx - tw * 0.5,
                     sy,
                     &lbl,
@@ -574,7 +585,7 @@ pub fn render_terrain_3d(
                 sx
             };
             canvas
-                .fb
+                .fb()
                 .draw_text_aa(draw_x, sy - 4.0, &lbl, 9.5, 1.15, tokens::TEXT_MUTED, 0.90);
         }
     }

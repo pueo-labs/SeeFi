@@ -462,7 +462,7 @@ pub fn render_holography_3d(
         let map_y = 70;
         let total_h = top_h + gap_h + bot_h;
 
-        canvas.fb.fill_rounded_rect_aa(
+        canvas.fb().fill_rounded_rect_aa(
             map_x - 10,
             map_y - 24,
             map_w + 20,
@@ -474,7 +474,7 @@ pub fn render_holography_3d(
         );
 
         // Upper inset: Reconstructed X-Z focus slice
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             map_x as f32,
             (map_y - 16) as f32,
             &format!(
@@ -494,11 +494,11 @@ pub fn render_holography_3d(
                 let ix = ix.min(recon.nx - 1);
                 let db = recon.db_rel_peak[iz * recon.nx + ix];
                 let v = ((db + 26.0) / 26.0).clamp(0.0, 1.0);
-                canvas.fb.set_px(map_x + px, map_y + py, lut.sample(v));
+                canvas.fb().set_px(map_x + px, map_y + py, lut.sample(v));
             }
         }
         canvas
-            .fb
+            .fb()
             .stroke_rect(map_x - 1, map_y - 1, map_w + 2, top_h + 2, wall_edge);
 
         // Rayleigh resolution scale bar in bottom-left of upper inset
@@ -507,11 +507,11 @@ pub fn render_holography_3d(
             .max(6.0) as i32;
         let bx = map_x + 8;
         let by = map_y + top_h - 10;
-        canvas.fb.hline(bx, bx + bar_px, by, tokens::TEXT_PRIMARY);
+        canvas.fb().hline(bx, bx + bar_px, by, tokens::TEXT_PRIMARY);
         canvas
-            .fb
+            .fb()
             .hline(bx, bx + bar_px, by + 1, tokens::TEXT_PRIMARY);
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             (bx + bar_px + 5) as f32,
             (by - 4) as f32,
             &format!("dx={:.1} cm", recon.diagnostics.rayleigh_dx_m * 100.0),
@@ -523,7 +523,7 @@ pub fn render_holography_3d(
 
         // Lower inset: Axial X-Y depth-of-focus cut
         let ax_y = map_y + top_h + gap_h;
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             map_x as f32,
             (ax_y - 14) as f32,
             &format!(
@@ -547,7 +547,7 @@ pub fn render_holography_3d(
                 let rel = (axial.intensity[iy * n_x + ix] / ax_max).max(1e-4);
                 let db = (10.0 * rel.log10()).clamp(-26.0, 0.0);
                 let v = ((db + 26.0) / 26.0).clamp(0.0, 1.0);
-                canvas.fb.set_px(map_x + px, ax_y + py, lut.sample(v));
+                canvas.fb().set_px(map_x + px, ax_y + py, lut.sample(v));
             }
         }
         // Horizontal cyan focus-plane marker line on axial cut
@@ -557,11 +557,11 @@ pub fn render_holography_3d(
         let focus_py = ax_y + ((1.0 - r_frac) * ((bot_h - 1) as f32)).round() as i32;
         for px in (map_x..(map_x + map_w)).step_by(6) {
             canvas
-                .fb
+                .fb()
                 .hline(px, (px + 3).min(map_x + map_w - 1), focus_py, cyan_col);
         }
         canvas
-            .fb
+            .fb()
             .stroke_rect(map_x - 1, ax_y - 1, map_w + 2, bot_h + 2, wall_edge);
     }
 

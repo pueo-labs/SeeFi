@@ -291,7 +291,7 @@ pub fn render_rti_3d(
         let map_x = (config.width as i32) - map_w - 96;
         let map_y = 74;
 
-        canvas.fb.fill_rounded_rect_aa(
+        canvas.fb().fill_rounded_rect_aa(
             map_x - 10,
             map_y - 24,
             map_w + 20,
@@ -305,7 +305,7 @@ pub fn render_rti_3d(
             "TOP-DOWN RTI SLICE ({:.1}x{:.1} m)",
             room.width_m, room.depth_m
         );
-        canvas.fb.draw_text_aa(
+        canvas.fb().draw_text_aa(
             map_x as f32,
             (map_y - 16) as f32,
             &map_title,
@@ -315,7 +315,7 @@ pub fn render_rti_3d(
             0.92,
         );
         canvas
-            .fb
+            .fb()
             .fill_rect(map_x, map_y, map_w, map_h, Rgb8::new(0x05, 0x0A, 0x13));
 
         // Render exact tomographic pixel matrix top-down (Y+ at top of floorplan)
@@ -327,7 +327,7 @@ pub fn render_rti_3d(
                 let ix = ix.min(solver.nx - 1);
                 let v = (recon.field[iy * solver.nx + ix] / norm_max).clamp(0.0, 1.0);
                 let c = lut.sample(v);
-                canvas.fb.set_px(map_x + px, map_y + py, c);
+                canvas.fb().set_px(map_x + px, map_y + py, c);
             }
         }
         // Draw drywall partition bar on top-down inset
@@ -339,14 +339,14 @@ pub fn render_rti_3d(
                 + ((1.0 - (y + room.depth_m * 0.5) / room.depth_m) * (map_h as f32)).round() as i32
         };
         let wy_px = to_my(room.partition_y_m);
-        canvas.fb.hline(to_mx(wx0), to_mx(wx1), wy_px, wall_edge);
+        canvas.fb().hline(to_mx(wx0), to_mx(wx1), wy_px, wall_edge);
         canvas
-            .fb
+            .fb()
             .hline(to_mx(wx0), to_mx(wx1), wy_px + 1, wall_edge);
 
         // Draw 12 perimeter nodes & hotspot uncertainty circles on inset
         for node in &solver.nodes {
-            canvas.fb.fill_circle_aa(
+            canvas.fb().fill_circle_aa(
                 to_mx(node.x_m) as f32,
                 to_my(node.y_m) as f32,
                 2.5,
@@ -356,7 +356,7 @@ pub fn render_rti_3d(
         }
         for hs in &recon.hotspots {
             let rx_px = (hs.uncertainty_radius_m / room.width_m) * (map_w as f32);
-            canvas.fb.draw_circle_ring_aa(
+            canvas.fb().draw_circle_ring_aa(
                 to_mx(hs.x_m) as f32,
                 to_my(hs.y_m) as f32,
                 rx_px,
@@ -366,7 +366,7 @@ pub fn render_rti_3d(
             );
         }
         canvas
-            .fb
+            .fb()
             .stroke_rect(map_x - 1, map_y - 1, map_w + 2, map_h + 2, wall_edge);
     }
 

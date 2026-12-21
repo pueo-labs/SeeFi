@@ -551,6 +551,13 @@ pub fn benchmark_render_latency(
     })
 }
 
+/// Decimals a MHz axis label needs so ticks `step_hz` apart read differently, at least `min`.
+pub(crate) fn mhz_decimals(step_hz: f64, min: usize) -> usize {
+    (min..6)
+        .find(|&d| step_hz >= 10f64.powi(6 - d as i32))
+        .unwrap_or(6)
+}
+
 /// Render the signature SeeFi instrument screen from a `SpectrumTimeline`.
 pub fn render_instrument(
     timeline: &SpectrumTimeline,
@@ -1421,14 +1428,15 @@ pub fn render_instrument(
             );
         }
 
+        let digits = mhz_decimals(span as f64 / major_x_divs as f64, 1);
         for step in 0..=major_x_divs {
             let frac = (step as f64) / (major_x_divs as f64);
             let fx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
             let mhz = ((lo as f64) + frac * (span as f64)) / 1_000_000.0;
             let lbl = if step == 0 || step == major_x_divs {
-                format!("{mhz:.1} MHz")
+                format!("{mhz:.digits$} MHz")
             } else {
-                format!("{mhz:.1}")
+                format!("{mhz:.digits$}")
             };
             let tw = measure_text(&lbl, 10.0);
             let lo_x = plot_x as f32;
@@ -1446,8 +1454,12 @@ pub fn render_instrument(
         }
 
         // Subtle right-margin RBW caption in footer gutter
-        let rbw_khz = (first.bin_width().as_hz() as f64) / 1_000.0;
-        let rbw_lbl = format!("{rbw_khz:.0} kHz");
+        let rbw_hz = first.bin_width().as_hz();
+        let rbw_lbl = if rbw_hz < 1_000 {
+            format!("{rbw_hz} Hz")
+        } else {
+            format!("{:.0} kHz", (rbw_hz as f64) / 1_000.0)
+        };
         fb.draw_text_right_aa(
             (w - 10) as f32,
             (footer_y + 11) as f32,
@@ -1805,6 +1817,7 @@ pub fn render_trace_svg(
         let span_mhz = (last.range().span().as_hz() as f64) / 1_000_000.0;
 
         // Vertical MHz graticule & labels
+        let digits = mhz_decimals(span_mhz * 1e6 / 8.0, 1);
         for step in 0..=8 {
             let frac = f64::from(step) / 8.0;
             let fx = pad_l + frac * pw;
@@ -1817,9 +1830,9 @@ pub fn render_trace_svg(
                 );
             }
             let lbl = if step == 0 || step == 8 {
-                format!("{mhz:.1} MHz")
+                format!("{mhz:.digits$} MHz")
             } else {
-                format!("{mhz:.1}")
+                format!("{mhz:.digits$}")
             };
             let _ = writeln!(
                 svg,
@@ -2426,6 +2439,21 @@ mod tests {
     use crate::fixture::generate_canonical_v1;
     use crate::palette::PaletteKind;
     use crate::sha256::sha256_hex;
+
+    #[test]
+    fn axis_labels_gain_decimals_only_on_narrow_spans() {
+        for (step, want) in [
+            (1e7, 1),
+            (1e5, 1),
+            (99_999.0, 2),
+            (62.5, 5),
+            (1.0, 6),
+            (0.1, 6),
+        ] {
+            assert_eq!(super::mhz_decimals(step, 1), want, "{step}");
+        }
+        assert_eq!(super::mhz_decimals(2e6, 0), 0);
+    }
 
     #[test]
     fn apng_numbers_its_chunks_and_rejects_mixed_sizes() {

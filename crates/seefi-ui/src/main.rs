@@ -55,9 +55,10 @@ use seefi_core::scene_holography::{Holography3DConfig, render_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_emitters_3d};
 use seefi_core::scene_radar::{Radar3DConfig, render_radar_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_rti_3d};
-use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
+use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d_with};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{SpectrumTimeline, TimelineEntry};
+use seefi_core::summary::WindowSummary;
 use seefi_core::units::{CalibrationState, FrequencyRange, Hz};
 use seefi_core::wifi_scan::{
     WifiBand, WifiScanObservation, scan_live_os_wifi, wifi_snapshots_to_timeline,
@@ -218,6 +219,8 @@ struct InstrumentApp {
     last_surface_size: (u32, u32),
     fresnel_model: FresnelLinkModel,
     timeline: SpectrumTimeline,
+    /// Summary of `timeline`. Cleared whenever the timeline changes.
+    cached_summary: Option<WindowSummary>,
     live_session: Option<LiveSweepSession>,
     full_range: FrequencyRange,
     min_t_ms: u64,
@@ -291,6 +294,7 @@ impl InstrumentApp {
             last_surface_size: (0, 0),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
+            cached_summary: None,
             live_session: None,
             full_range: range,
             min_t_ms,
@@ -352,6 +356,7 @@ impl InstrumentApp {
             last_surface_size: (0, 0),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
+            cached_summary: None,
             live_session: Some(session),
             full_range: range,
             min_t_ms: 0,
@@ -513,6 +518,7 @@ impl InstrumentApp {
                     1_500,
                 ) {
                     self.timeline = tl;
+                    self.cached_summary = None;
                     self.max_t_ms = (self.live_wifi_history.len() as u64) * 1_500 + 100;
                     if !self.frozen {
                         self.playhead_ms = self.max_t_ms;
@@ -540,6 +546,7 @@ impl InstrumentApp {
                 Some(LiveEvent::Sweep(row)) => {
                     let t_ms = row.timestamp().monotonic.as_ns() / 1_000_000;
                     self.full_range = row.range();
+                    self.cached_summary = None;
                     if self.timeline.push_sweep(row).is_ok() {
                         self.timeline.retain_recent(LIVE_RING_MAX_ENTRIES);
                         self.max_t_ms = self.max_t_ms.max(t_ms);
@@ -551,6 +558,7 @@ impl InstrumentApp {
                 }
                 Some(LiveEvent::Gap(gap)) => {
                     let end_ms = gap.end().as_ns() / 1_000_000;
+                    self.cached_summary = None;
                     self.timeline.push_gap(gap);
                     self.timeline.retain_recent(LIVE_RING_MAX_ENTRIES);
                     self.max_t_ms = self.max_t_ms.max(end_ms);
@@ -583,8 +591,10 @@ impl InstrumentApp {
             ViewMode::Spectrum2D => {
                 render_instrument(&self.timeline, self.config).map_err(|e| e.to_string())
             }
-            ViewMode::Terrain3D => render_terrain_3d(
+            ViewMode::Terrain3D => render_terrain_3d_with(
                 &self.timeline,
+                self.cached_summary
+                    .get_or_insert_with(|| WindowSummary::from_timeline(&self.timeline)),
                 Terrain3DConfig {
                     width: w,
                     height: h,
@@ -1175,6 +1185,7 @@ impl ApplicationHandler for InstrumentApp {
                                     1_500,
                                 ) {
                                     self.timeline = tl;
+                                    self.cached_summary = None;
                                     self.config.freq_view = None;
                                 }
                                 self.show_toast(format!(
@@ -1348,6 +1359,7 @@ fn bench_3d_field_modes() -> Result<(), String> {
     let rti_solver =
         RtiSolver::build_default(RtiRoomGeometry::default()).map_err(|e| e.to_string())?;
 
+    let summary = WindowSummary::from_timeline(&tl);
     bench_scene("3d-terrain", w3, h3, 12, |i| {
         let mut cfg = Terrain3DConfig {
             width: w3,
@@ -1355,7 +1367,7 @@ fn bench_3d_field_modes() -> Result<(), String> {
             ..Terrain3DConfig::default()
         };
         cfg.camera.yaw_deg += (i as f32) * 3.0;
-        render_terrain_3d(&tl, cfg).map_err(|e| e.to_string())
+        render_terrain_3d_with(&tl, &summary, cfg).map_err(|e| e.to_string())
     })?;
     bench_scene("3d-rti-wall", w3, h3, 12, |i| {
         let t = (i as f32) * 0.15;
