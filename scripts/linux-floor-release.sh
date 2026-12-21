@@ -38,6 +38,7 @@ target/release/seefi radar-verify
 target/release/seefi track-verify
 target/release/seefi verify-rti-stream
 target/release/seefi verify-wifi-scan
+target/release/seefi verify-bench-tools
 target/release/seefi-ui --bench
 target/release/seefi repo-check
 

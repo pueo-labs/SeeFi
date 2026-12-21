@@ -5,10 +5,8 @@ name: Linux release floor
 # The organization runner group rejects public repositories, so this public
 # repo schedules that container on a pinned ubuntu-24.04 hosted runner.
 on:
+  # CI runs this as a job on every change, and Release runs it to build the archive.
   workflow_call:
-  push:
-    branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read

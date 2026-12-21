@@ -51,6 +51,7 @@ jobs:
           cargo run --release --locked --bin seefi -- track-verify
           cargo run --release --locked --bin seefi -- verify-rti-stream
           cargo run --release --locked --bin seefi -- verify-wifi-scan
+          cargo run --release --locked --bin seefi -- verify-bench-tools
           cargo run --release --locked --bin seefi-ui -- --bench
           cargo run --release --locked --bin seefi -- repo-check
 
