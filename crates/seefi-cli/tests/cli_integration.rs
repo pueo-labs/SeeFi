@@ -4,7 +4,8 @@
 
 use std::env;
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 
 fn seefi_cmd() -> Command {
     Command::new(env!("CARGO_BIN_EXE_seefi"))
@@ -108,8 +109,30 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
     assert!(imp.status.success());
     assert!(tmp.join("hrf.seefi-meta.json").is_file());
 
-    // 6. All built-in verification gates (Track 1, Live SDR, Track 2 CSI, 3D RTI, FTM/MUSIC/TDOA, Holography, Passive Radar, Tracker & Live Streams)
-    for gate in [
+    // 6. Animated capture
+    let anim = tmp.join("capture.png");
+    let cap = seefi_cmd()
+        .arg("render-capture")
+        .arg(&meta)
+        .arg("--out")
+        .arg(&anim)
+        .args(["--frames", "2", "--width", "640", "--height", "400"])
+        .output()
+        .unwrap();
+    assert!(
+        cap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cap.stderr)
+    );
+    assert_eq!(&fs::read(&anim).unwrap()[37..41], b"acTL");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// The gates are independent processes, so run them together.
+#[test]
+fn cli_verification_gates_pass() {
+    let gates = [
         "verify",
         "verify-live-adapter",
         "csi-verify",
@@ -121,16 +144,32 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
         "track-verify",
         "verify-rti-stream",
         "verify-wifi-scan",
-    ] {
-        let out = seefi_cmd().arg(gate).output().unwrap();
+        "verify-bench-tools",
+    ];
+    let running = gates.map(|gate| {
+        let child = seefi_cmd()
+            .arg(gate)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        (gate, child)
+    });
+    for (gate, child) in running {
+        let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
             "`seefi {gate}` failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
 
-    // 7. 3D headless render CLI subcommands (all 6 3D modes)
+#[test]
+fn cli_renders_every_3d_mode() {
+    let tmp = env::temp_dir().join(format!("seefi-int-3d-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
     for mode in [
         "terrain",
         "rti",
@@ -155,7 +194,14 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
         assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 
-    // 8. Walk-around RSSI CSV localizer with Gudmundson correlated-shadowing floorplan PNG
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_localizes_a_walkaround_survey() {
+    let tmp = env::temp_dir().join(format!("seefi-int-walk-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
     let walk_csv = tmp.join("walk.csv");
     fs::write(
         &walk_csv,
@@ -177,6 +223,97 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
     );
     let walk_bytes = fs::read(&walk_png).unwrap();
     assert_eq!(&walk_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// A still link as ESP32-C5 firmware prints it: 16 subcarriers at 200 Hz with receiver noise.
+fn still_link_log(frames: u32, mut seed: u32) -> String {
+    let mut log = String::from("I (300) csi_recv: boot\n");
+    for n in 0..frames {
+        let iq: Vec<String> = (0..32)
+            .map(|k: i32| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (40 + k % 7 + (seed >> 30) as i32).to_string()
+            })
+            .collect();
+        // Start just before the 32-bit clock wraps.
+        let ts = (u32::MAX - 100_000).wrapping_add(n * 5_000);
+        log.push_str(&format!(
+            "CSI_DATA,{n},AA:BB:CC:DD:EE:FF,-44,11,-96,2,18,36,{ts},47,1,32,0,\"[{}]\"\n",
+            iq.join(",")
+        ));
+    }
+    log
+}
+
+#[test]
+fn cli_records_freezes_and_scores_csi_without_keeping_macs_or_overclaiming() {
+    let tmp = env::temp_dir().join(format!("seefi-int-csi-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let ok = |out: Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let record = |name: &str, label: &str, seed: u32| {
+        let log = tmp.join(format!("{name}.csv"));
+        fs::write(&log, still_link_log(600, seed)).unwrap();
+        seefi_cmd()
+            .args(["live-csi", "--session-id", name, "--label", label])
+            .args(["--max-seconds", "60", "--source-file"])
+            .arg(&log)
+            .arg("--record-out")
+            .arg(tmp.join(format!("{name}.seefi-csi")))
+            .output()
+            .unwrap()
+    };
+    let receipt = ok(record("day1", "quiet-empty", 1));
+    assert!(receipt.contains("\"source\": \"REPLAY\""), "{receipt}");
+    assert!(
+        receipt.contains("\"effective_rate_hz\": 200.00"),
+        "{receipt}"
+    );
+    assert!(receipt.contains("\"clock_resets\": 0"), "{receipt}");
+    // Evidence is never overwritten, and labels are checked.
+    assert!(!record("day1", "quiet-empty", 1).status.success());
+    assert!(!record("other", "empty-room", 1).status.success());
+    ok(record("day2", "quiet-empty", 2));
+    let bytes = fs::read(tmp.join("day1.seefi-csi")).unwrap();
+    assert!(!bytes.windows(8).any(|w| w == b"AA:BB:CC"));
+
+    let frozen = tmp.join("day1.seefi-freeze");
+    let freeze = |path: &Path| {
+        seefi_cmd()
+            .args(["csi-freeze", "--primary", "b4-cusum-glrt", "--out"])
+            .arg(path)
+            .arg(tmp.join("day1.seefi-csi"))
+            .output()
+            .unwrap()
+    };
+    ok(freeze(&frozen));
+    assert!(!freeze(&frozen).status.success());
+
+    let qualify = |session: &str| {
+        let manifest = tmp.join("holdout.csv");
+        fs::write(&manifest, format!("file,onset_ms\n{session}.seefi-csi,\n")).unwrap();
+        seefi_cmd()
+            .arg("csi-qualify")
+            .arg("--frozen")
+            .arg(&frozen)
+            .arg("--manifest")
+            .arg(&manifest)
+            .output()
+            .unwrap()
+    };
+    let report = ok(qualify("day2"));
+    assert_eq!(report.matches("REHEARSAL ONLY").count(), 4, "{report}");
+    assert!(report.contains("false alarms   0 in"), "{report}");
+    assert!(!qualify("day1").status.success(), "leakage must be refused");
 
     let _ = fs::remove_dir_all(&tmp);
 }

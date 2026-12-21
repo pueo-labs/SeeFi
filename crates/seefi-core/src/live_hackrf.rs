@@ -21,7 +21,6 @@ use crate::provenance::{GainConfig, SourceKind};
 use crate::spectrum::{AcquisitionGap, BinSample, GapReason, SpectrumTimeline, SweepRow};
 use crate::units::{
     CalibrationState, FrequencyRange, Hz, MonotonicNs, TimestampPair, TimestampProvenance,
-    WallTimeUtcNs,
 };
 
 /// Validated receive-only `hackrf_sweep` command-line parameters.
@@ -171,16 +170,15 @@ impl LiveSweepSession {
                     Ok(_) => {
                         let now_ns = started.elapsed().as_nanos() as u64;
                         if let Some(row) = assembler.push_csv_line(&line, now_ns) {
-                            if let Some(gap_start) = backpressure_gap_start_ns.take() {
-                                if now_ns > gap_start {
-                                    if let Ok(gap) = AcquisitionGap::try_new(
-                                        MonotonicNs::new(gap_start),
-                                        MonotonicNs::new(now_ns),
-                                        GapReason::Backpressure,
-                                    ) {
-                                        let _ = tx.try_send(LiveEvent::Gap(gap));
-                                    }
-                                }
+                            if let Some(gap_start) = backpressure_gap_start_ns.take()
+                                && now_ns > gap_start
+                                && let Ok(gap) = AcquisitionGap::try_new(
+                                    MonotonicNs::new(gap_start),
+                                    MonotonicNs::new(now_ns),
+                                    GapReason::Backpressure,
+                                )
+                            {
+                                let _ = tx.try_send(LiveEvent::Gap(gap));
                             }
                             match tx.try_send(LiveEvent::Sweep(row)) {
                                 Ok(()) => {}
@@ -444,7 +442,7 @@ pub struct LiveSessionSummary {
 /// Incremental streaming assembler for interleaved `hackrf_sweep` CSV quarter-bands.
 struct StreamingSweepAssembler {
     gain: Option<GainConfig>,
-    current: BTreeMap<u64, (u64, u64, i64, Vec<BinSample>)>,
+    current: BTreeMap<u64, Vec<BinSample>>,
     global_low: u64,
     global_high: u64,
     ref_bin_width: u64,
@@ -478,15 +476,7 @@ impl StreamingSweepAssembler {
         } else {
             None
         };
-        self.current.insert(
-            parsed.hz_low,
-            (
-                parsed.hz_high,
-                parsed.bin_width_hz,
-                parsed.wall_utc_ns,
-                parsed.bins,
-            ),
-        );
+        self.current.insert(parsed.hz_low, parsed.bins);
         emitted
     }
 
@@ -506,10 +496,8 @@ impl StreamingSweepAssembler {
         let span = self.global_high - self.global_low;
         let total_bins = ((span + self.ref_bin_width / 2) / self.ref_bin_width).max(1) as usize;
         let mut unified = vec![BinSample::Missing; total_bins];
-        let mut min_wall = i64::MAX;
 
-        for (hz_low, (_hz_high, _bw, wall_ns, bins)) in chunks {
-            min_wall = min_wall.min(wall_ns);
+        for (hz_low, bins) in chunks {
             let offset_hz = hz_low.saturating_sub(self.global_low);
             let start_idx = ((offset_hz + self.ref_bin_width / 2) / self.ref_bin_width) as usize;
             for (k, sample) in bins.into_iter().enumerate() {
@@ -526,11 +514,7 @@ impl StreamingSweepAssembler {
         SweepRow::try_new(
             TimestampPair {
                 monotonic: MonotonicNs::new(host_ns),
-                wall_utc: if min_wall != i64::MAX {
-                    Some(WallTimeUtcNs::new(min_wall))
-                } else {
-                    None
-                },
+                wall_utc: None,
                 provenance: TimestampProvenance::HostArrival,
             },
             range,

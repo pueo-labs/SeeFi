@@ -1202,7 +1202,7 @@ pub fn compute_axial_focus_slice(
         let recon = reconstruct_asm_2d(hologram, r, compensate_slab)?;
         for ix in 0..nx {
             // Average the two central rows when nz is even so a centered point hits symmetrically
-            let v = if nz % 2 == 0 && mid_z > 0 {
+            let v = if nz.is_multiple_of(2) && mid_z > 0 {
                 0.5 * (recon.intensity[(mid_z - 1) * nx + ix] + recon.intensity[mid_z * nx + ix])
             } else {
                 recon.intensity[mid_z * nx + ix]

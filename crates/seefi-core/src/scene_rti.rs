@@ -5,7 +5,7 @@
 //! - 12 glowing perimeter ESP32-class RF node beacons & 66 criss-crossing Fresnel mesh links
 //!   (perturbed links illuminate warm amber proportional to measured `|delta_y|`)
 //! - 3D volumetric Oklab attenuation perturbation cloud reconstructed purely from the
-//!   Tikhonov-MAP inverse solver + floor iso-attenuation heatmap & 90% uncertainty ellipses
+//!   Tikhonov-MAP inverse solver + floor iso-attenuation heatmap & uncertainty rings
 //! - Top-right 2D orthographic tomographic floorplan inset for exact top-down reading.
 
 use crate::error::CoreError;
@@ -179,7 +179,7 @@ pub fn render_rti_3d(
     }
 
     // -------------------------------------------------------------------------
-    // 4. HONEST 90% SPATIAL UNCERTAINTY RINGS & VERTICAL PIN DROPS ON HOTSPOTS
+    // 4. NOMINAL UNCERTAINTY RINGS & VERTICAL PIN DROPS ON HOTSPOTS
     // -------------------------------------------------------------------------
     for hs in &recon.hotspots {
         let ring_steps = 40usize;

@@ -10,17 +10,23 @@
 
 #![forbid(unsafe_code)]
 
+pub mod array_phase;
 pub mod csi;
+pub mod csi_bench;
 pub mod csi_detectors;
 pub mod csi_eval;
 pub mod csi_fixture;
 pub mod csi_frame;
 pub mod error;
+pub mod field_csi;
+pub mod field_rti;
 pub mod fixture;
 pub mod font;
 pub mod fresnel;
+pub mod hackrf_bench;
 pub mod hackrf_sweep;
 pub mod holography;
+pub mod kraken_doa;
 pub mod live_csi;
 pub mod live_hackrf;
 pub mod localize;
@@ -31,7 +37,9 @@ pub mod render;
 pub mod render3d;
 pub mod replay;
 pub mod rti;
+pub mod rti_accuracy;
 pub mod rti_ingest;
+pub mod rti_soak;
 pub mod scene_fresnel;
 pub mod scene_holography;
 pub mod scene_localize;

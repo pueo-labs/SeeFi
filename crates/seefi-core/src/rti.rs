@@ -20,6 +20,11 @@
 use crate::error::CoreError;
 use crate::provenance::SourceKind;
 
+/// Smallest reconstructed attenuation reported as a hotspot.
+const MIN_ALERT: f32 = 0.72;
+/// How far above noise-only fluctuation a hotspot must stand when link noise is known.
+pub const NULL_SIGMAS: f32 = 5.0;
+
 /// Physical 2D/3D room geometry and optional interior partition wall for RTI.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RtiRoomGeometry {
@@ -103,7 +108,10 @@ pub struct RtiHotspot {
     pub y_m: f32,
     /// Peak reconstructed attenuation perturbation in `dB` equivalent units.
     pub peak_attenuation: f32,
-    /// Honest 90% spatial uncertainty radius (`meters`) derived from posterior variance & peak curvature.
+    /// Uncertainty radius in meters: a nominal radius from posterior variance, widened by
+    /// measured link noise when that is known. Its coverage is not calibrated. On published
+    /// measurements of real people it held the true position less often than 90% of the time
+    /// (docs/field-evidence.md).
     pub uncertainty_radius_m: f32,
     /// Whether the reconstructed hotspot lies behind the interior drywall partition.
     pub behind_wall: bool,
@@ -151,6 +159,8 @@ pub struct RtiSolver {
     pub xs: Vec<f32>,
     /// Pixel center Y coordinates (`ny`).
     pub ys: Vec<f32>,
+    /// Diagonal regularization already present in `gram_a`.
+    reg_alpha: f32,
     /// Forward elliptical Fresnel weight matrix `W` (`links.len() * (nx * ny)`).
     weights: Vec<f32>,
     /// Precomputed exact linear inversion matrix `Pi` (`(nx * ny) * links.len()`).
@@ -335,6 +345,7 @@ impl RtiSolver {
             ny,
             xs,
             ys,
+            reg_alpha,
             weights,
             proj,
             posterior_std,
@@ -434,7 +445,7 @@ impl RtiSolver {
             }
         }
 
-        let alert_threshold = 0.72_f32;
+        let alert_threshold = MIN_ALERT;
         let hotspots = self.extract_hotspots(&field, &self.posterior_std, alert_threshold);
 
         Ok(RtiReconstruction {
@@ -475,6 +486,35 @@ impl RtiSolver {
         source: SourceKind,
         observed_deltas: &[Option<f32>],
     ) -> Result<RtiReconstruction, CoreError> {
+        self.solve(source, observed_deltas, None)
+    }
+
+    /// Masked reconstruction that knows how noisy each link is.
+    ///
+    /// Noisy links get less weight, a hotspot must exceed [`NULL_SIGMAS`] standard deviations of
+    /// what noise alone produces, and each ring follows from noise and peak curvature.
+    pub fn reconstruct_with_noise(
+        &self,
+        source: SourceKind,
+        observed_deltas: &[Option<f32>],
+        link_std_db: &[f32],
+    ) -> Result<RtiReconstruction, CoreError> {
+        if link_std_db.len() != self.links.len()
+            || link_std_db.iter().any(|s| !s.is_finite() || *s < 0.0)
+        {
+            return Err(CoreError::Render(
+                "RTI link noise needs one non-negative value per link".to_owned(),
+            ));
+        }
+        self.solve(source, observed_deltas, Some(link_std_db))
+    }
+
+    fn solve(
+        &self,
+        source: SourceKind,
+        observed_deltas: &[Option<f32>],
+        link_std_db: Option<&[f32]>,
+    ) -> Result<RtiReconstruction, CoreError> {
         let m = self.links.len();
         if observed_deltas.len() != m {
             return Err(CoreError::Render(
@@ -490,13 +530,13 @@ impl RtiSolver {
         let mo = online.len();
 
         // Fast path: all links online -> reuse precomputed linear operator Pi
-        if mo == m {
+        if mo == m && link_std_db.is_none() {
             let dense: Vec<f32> = observed_deltas.iter().map(|v| v.unwrap_or(0.0)).collect();
             return self.reconstruct(source, &dense);
         }
 
         let p = self.nx * self.ny;
-        let alert_threshold = 0.72_f32;
+        let mut alert_threshold = MIN_ALERT;
         if mo == 0 {
             return Ok(RtiReconstruction {
                 source,
@@ -520,6 +560,10 @@ impl RtiSolver {
             for (c, &lj) in online.iter().enumerate() {
                 a_oo[r * mo + c] = self.gram_a[li * m + lj];
             }
+            // The Gram diagonal already holds `reg_alpha`; raise it to the measured variance.
+            if let Some(std) = link_std_db {
+                a_oo[r * mo + r] += f64::from(std[li] * std[li] - self.reg_alpha).max(0.0);
+            }
         }
 
         // 2. Factor A_OO = L_OO * L_OO^T and solve A_OO * z = y_O
@@ -533,6 +577,9 @@ impl RtiSolver {
         let mut max_val = 0.0_f32;
         let mut b_row = vec![0.0_f64; mo];
         let mut u_buf = vec![0.0_f64; mo];
+        // Noise mode: response of each pixel to one standard deviation of noise on each link.
+        let mut noise_rows: Vec<f64> = Vec::new();
+        let mut worst_null_var = 0.0_f64;
 
         for j in 0..p {
             let mut sum = 0.0_f64;
@@ -560,9 +607,28 @@ impl RtiSolver {
                 explained += val * val;
             }
             post_std[j] = (1.0 - explained).clamp(0.02, 1.0).sqrt() as f32;
+
+            if let Some(std) = link_std_db {
+                let sol = cholesky_solve(&l_oo, mo, &b_row);
+                let mut var = 0.0;
+                for (s, &li) in sol.iter().zip(&online) {
+                    let v = s * f64::from(std[li]);
+                    var += v * v;
+                    noise_rows.push(v);
+                }
+                worst_null_var = worst_null_var.max(var);
+            }
         }
 
-        let hotspots = self.extract_hotspots(&field, &post_std, alert_threshold);
+        if link_std_db.is_some() {
+            alert_threshold = alert_threshold.max(NULL_SIGMAS * worst_null_var.sqrt() as f32);
+        }
+        let mut hotspots = self.extract_hotspots(&field, &post_std, alert_threshold);
+        if link_std_db.is_some() {
+            for h in &mut hotspots {
+                h.uncertainty_radius_m = self.ring_from_noise(&field, &noise_rows, mo, h);
+            }
+        }
         let link_deltas_db = observed_deltas.iter().map(|v| v.unwrap_or(0.0)).collect();
 
         Ok(RtiReconstruction {
@@ -577,6 +643,29 @@ impl RtiSolver {
             alert_threshold,
             online_links: mo,
         })
+    }
+
+    /// Nominal radius widened by noise, which moves a maximum by its gradient over the curvature.
+    fn ring_from_noise(&self, field: &[f32], rows: &[f64], mo: usize, h: &RtiHotspot) -> f32 {
+        let nearest = |axis: &[f32], v: f32| axis.iter().position(|&a| a == v).unwrap_or(1);
+        let j = nearest(&self.ys, h.y_m) * self.nx + nearest(&self.xs, h.x_m);
+        let axis_var = |step: usize, spacing: f32| {
+            let d = f64::from(spacing);
+            let (lo, hi) = (j - step, j + step);
+            let curvature = f64::from(2.0 * field[j] - field[lo] - field[hi]).max(1e-6) / (d * d);
+            let gradient_var: f64 = rows[lo * mo..(lo + 1) * mo]
+                .iter()
+                .zip(&rows[hi * mo..(hi + 1) * mo])
+                .map(|(a, b)| ((b - a) / (2.0 * d)).powi(2))
+                .sum();
+            gradient_var / (curvature * curvature)
+        };
+        let dx = self.xs[1] - self.xs[0];
+        let dy = self.ys[1] - self.ys[0];
+        // sqrt(-2 ln 0.1) = 2.146 is the 90% radius of a round 2D Gaussian per unit sigma.
+        let noise = 2.146 * (0.5 * (axis_var(1, dx) + axis_var(self.nx, dy))).sqrt();
+        let limit = f64::from(0.5 * self.room.width_m.hypot(self.room.depth_m));
+        noise.hypot(f64::from(h.uncertainty_radius_m)).min(limit) as f32
     }
 
     fn extract_hotspots(

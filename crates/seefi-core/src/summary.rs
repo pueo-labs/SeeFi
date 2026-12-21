@@ -228,10 +228,10 @@ impl WindowSummary {
             for b in 0..num_bins {
                 let mut high_cnt = 0usize;
                 for row in &sweeps {
-                    if let Some(v) = row.bins().get(b).and_then(|s| s.as_finite_db()) {
-                        if v > floor_db + 15.0 {
-                            high_cnt += 1;
-                        }
+                    if let Some(v) = row.bins().get(b).and_then(|s| s.as_finite_db())
+                        && v > floor_db + 15.0
+                    {
+                        high_cnt += 1;
                     }
                 }
                 if !sweeps.is_empty() && (high_cnt * 100 / sweeps.len()) >= 85 {
@@ -269,29 +269,28 @@ impl WindowSummary {
             for i in 3..active_bin.len().saturating_sub(3) {
                 if let (Some((b_prev, _, _)), Some((b_curr, v_curr, t_curr))) =
                     (active_bin[i - 1], active_bin[i])
+                    && b_prev.abs_diff(b_curr) >= min_hop_bins
                 {
-                    if b_prev.abs_diff(b_curr) >= min_hop_bins {
-                        // Verify pre-hop stability (3 sweeps near b_prev) and post-hop stability (3 sweeps near b_curr).
-                        let pre_stable = (i - 3..i).all(|k| {
-                            active_bin[k]
-                                .is_some_and(|(bk, _, _)| bk.abs_diff(b_prev) <= stable_tol_bins)
+                    // Verify pre-hop stability (3 sweeps near b_prev) and post-hop stability (3 sweeps near b_curr).
+                    let pre_stable = (i - 3..i).all(|k| {
+                        active_bin[k]
+                            .is_some_and(|(bk, _, _)| bk.abs_diff(b_prev) <= stable_tol_bins)
+                    });
+                    let post_stable = (i..i + 3).all(|k| {
+                        active_bin[k]
+                            .is_some_and(|(bk, _, _)| bk.abs_diff(b_curr) <= stable_tol_bins)
+                    });
+                    if pre_stable && post_stable {
+                        found_hops.push(HopSummary {
+                            from_freq: Hz::from_hz(
+                                low_hz.saturating_add((b_prev as u64).saturating_mul(bw_hz)),
+                            ),
+                            to_freq: Hz::from_hz(
+                                low_hz.saturating_add((b_curr as u64).saturating_mul(bw_hz)),
+                            ),
+                            at_ms: t_curr,
+                            post_hop_db: v_curr,
                         });
-                        let post_stable = (i..i + 3).all(|k| {
-                            active_bin[k]
-                                .is_some_and(|(bk, _, _)| bk.abs_diff(b_curr) <= stable_tol_bins)
-                        });
-                        if pre_stable && post_stable {
-                            found_hops.push(HopSummary {
-                                from_freq: Hz::from_hz(
-                                    low_hz.saturating_add((b_prev as u64).saturating_mul(bw_hz)),
-                                ),
-                                to_freq: Hz::from_hz(
-                                    low_hz.saturating_add((b_curr as u64).saturating_mul(bw_hz)),
-                                ),
-                                at_ms: t_curr,
-                                post_hop_db: v_curr,
-                            });
-                        }
                     }
                 }
             }

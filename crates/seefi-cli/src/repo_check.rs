@@ -19,6 +19,7 @@ const FORBIDDEN_CAPTURE_EXTS: &[&str] = &[
     "pcapng",
     "cap",
     "sigmf-data",
+    "seefi-csi",
 ];
 
 const ZERO_DEP_CRATES: &[&str] = &["seefi-core", "seefi-cli"];
@@ -99,7 +100,7 @@ fn check_markdown_docs(root: &Path, errors: &mut Vec<String>) -> usize {
                 stripped_lines.push(line);
             }
         }
-        if fence_count % 2 != 0 {
+        if !fence_count.is_multiple_of(2) {
             errors.push(format!(
                 "{rel}: unbalanced fenced code blocks ({fence_count})"
             ));

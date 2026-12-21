@@ -357,17 +357,17 @@ impl SpectrumTimeline {
             return Err(CoreError::UnitCalibrationMismatch);
         }
         let ts = row.timestamp().monotonic;
-        if let Some(prev) = self.last_monotonic {
-            if ts < prev {
-                self.quarantined_count = self.quarantined_count.saturating_add(1);
-                self.pending_quarantine_flag = true;
-                return Ok(AppendOutcome::QuarantinedNonMonotonic);
-            }
+        if let Some(prev) = self.last_monotonic
+            && ts < prev
+        {
+            self.quarantined_count = self.quarantined_count.saturating_add(1);
+            self.pending_quarantine_flag = true;
+            return Ok(AppendOutcome::QuarantinedNonMonotonic);
         }
-        if let (Some(prev_gain), Some(curr_gain)) = (self.last_gain, row.gain()) {
-            if prev_gain != curr_gain {
-                row.mark_gain_changed();
-            }
+        if let (Some(prev_gain), Some(curr_gain)) = (self.last_gain, row.gain())
+            && prev_gain != curr_gain
+        {
+            row.mark_gain_changed();
         }
         if self.pending_quarantine_flag {
             row.mark_non_monotonic_quarantined();

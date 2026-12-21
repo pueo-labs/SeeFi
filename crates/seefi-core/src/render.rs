@@ -599,10 +599,10 @@ pub fn render_instrument(
         match entry {
             TimelineEntry::Sweep(row) => {
                 let t_ns = row.timestamp().monotonic.as_ns();
-                if let Some(h_ms) = horizon_ms {
-                    if t_ns > h_ms.saturating_mul(1_000_000) {
-                        continue;
-                    }
+                if let Some(h_ms) = horizon_ms
+                    && t_ns > h_ms.saturating_mul(1_000_000)
+                {
+                    continue;
                 }
                 min_t_ns = Some(min_t_ns.map_or(t_ns, |m| m.min(t_ns)));
                 max_t_ns = max_t_ns.max(t_ns);
@@ -1461,91 +1461,91 @@ pub fn render_instrument(
         // ---------------------------------------------------------------------
         // 6. SHARED TRANSLUCENT CROSSHAIR, 1D TARGET RETICLE & READOUT CARD
         // ---------------------------------------------------------------------
-        if let Some(cur_hz) = config.cursor_freq_hz {
-            if view.contains(Hz::from_hz(cur_hz)) {
-                let frac = ((cur_hz - lo) as f64) / (span.max(1) as f64);
-                let cx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
+        if let Some(cur_hz) = config.cursor_freq_hz
+            && view.contains(Hz::from_hz(cur_hz))
+        {
+            let frac = ((cur_hz - lo) as f64) / (span.max(1) as f64);
+            let cx = plot_x + (frac * ((plot_w - 1) as f64)).round() as i32;
 
-                // Translucent vertical hairline across both 1D cavity and 2D waterfall
-                fb.vline_alpha(cx, trace_y, trace_y + trace_h - 1, accent, 0.72);
-                fb.vline_alpha(cx, wf_y, wf_y + wf_h - 1, accent, 0.62);
-                // Crisp divider & footer anchor pip
-                fb.fill_rect(cx - 1, divider_y - 1, 3, 4, accent);
-                fb.fill_rect(cx - 1, footer_y, 3, 4, accent);
+            // Translucent vertical hairline across both 1D cavity and 2D waterfall
+            fb.vline_alpha(cx, trace_y, trace_y + trace_h - 1, accent, 0.72);
+            fb.vline_alpha(cx, wf_y, wf_y + wf_h - 1, accent, 0.62);
+            // Crisp divider & footer anchor pip
+            fb.fill_rect(cx - 1, divider_y - 1, 3, 4, accent);
+            fb.fill_rect(cx - 1, footer_y, 3, 4, accent);
 
-                let bin_idx = (((cur_hz.saturating_sub(full_lo)) as f64)
-                    / (first.bin_width().as_hz().max(1) as f64))
-                    .round() as usize;
-                let cur_db = sweeps
-                    .last()
-                    .and_then(|s| s.bins().get(bin_idx))
-                    .and_then(|b| b.as_finite_db());
+            let bin_idx = (((cur_hz.saturating_sub(full_lo)) as f64)
+                / (first.bin_width().as_hz().max(1) as f64))
+                .round() as usize;
+            let cur_db = sweeps
+                .last()
+                .and_then(|s| s.bins().get(bin_idx))
+                .and_then(|b| b.as_finite_db());
 
-                // Precision SDF target reticle snapped onto the 1D live spectrum trace
-                if let Some(db) = cur_db {
-                    let cy_f = db_to_y_f32(db, config.scale, trace_y, trace_h);
-                    let cx_f = (cx as f32) + 0.5;
-                    fb.fill_circle_aa(cx_f, cy_f, 6.2, Rgb8::new(0x05, 0x0A, 0x13), 0.75);
-                    fb.draw_circle_ring_aa(cx_f, cy_f, 5.0, 1.45, accent, 0.98);
-                    fb.fill_circle_aa(cx_f, cy_f, 1.7, tokens::CLIPPED_PEAK, 0.98);
-                }
-
-                // Glass-dark 2-line floating readout card with warm-amber left accent bar
-                let line1 = format!("{:.3} MHz", (cur_hz as f64) / 1_000_000.0);
-                let level_str = cur_db.map_or_else(|| "MISSING".to_owned(), |v| format!("{v:.2}"));
-                let line2 = format!(
-                    "{level_str} {} · t = {:.2} s",
-                    timeline.calibration().power_unit().display_label(),
-                    (t_end_ns as f64) / 1_000_000_000.0,
-                );
-                let w1 = measure_text(&line1, 11.5);
-                let w2 = measure_text(&line2, 9.5);
-                let card_w = (w1.max(w2) + 26.0).round() as i32;
-                let card_h = 40;
-                // Avoid colliding with the top-left LIVE/MAX-HOLD micro-legend
-                let prefer_right = cx + 12 + card_w < plot_x + plot_w - 6;
-                let mut card_x = if prefer_right {
-                    cx + 12
-                } else {
-                    (cx - card_w - 12).max(plot_x + 6)
-                };
-                let card_y = if card_x < plot_x + 148 {
-                    trace_y + 30
-                } else {
-                    trace_y + 8
-                };
-                card_x = card_x.clamp(plot_x + 6, (plot_x + plot_w - card_w - 6).max(plot_x + 6));
-
-                fb.fill_rounded_rect_aa(
-                    card_x,
-                    card_y,
-                    card_w,
-                    card_h,
-                    5.0,
-                    Rgb8::new(0x10, 0x15, 0x1D),
-                    0.91,
-                    Some((Rgb8::new(0x36, 0x43, 0x55), 0.90)),
-                );
-                fb.fill_rect(card_x + 1, card_y + 5, 3, card_h - 10, accent);
-                fb.draw_text_aa(
-                    (card_x + 12) as f32,
-                    (card_y + 7) as f32,
-                    &line1,
-                    11.5,
-                    1.40,
-                    tokens::TEXT_PRIMARY,
-                    0.98,
-                );
-                fb.draw_text_aa(
-                    (card_x + 12) as f32,
-                    (card_y + 23) as f32,
-                    &line2,
-                    9.5,
-                    1.10,
-                    tokens::TEXT_MUTED,
-                    0.95,
-                );
+            // Precision SDF target reticle snapped onto the 1D live spectrum trace
+            if let Some(db) = cur_db {
+                let cy_f = db_to_y_f32(db, config.scale, trace_y, trace_h);
+                let cx_f = (cx as f32) + 0.5;
+                fb.fill_circle_aa(cx_f, cy_f, 6.2, Rgb8::new(0x05, 0x0A, 0x13), 0.75);
+                fb.draw_circle_ring_aa(cx_f, cy_f, 5.0, 1.45, accent, 0.98);
+                fb.fill_circle_aa(cx_f, cy_f, 1.7, tokens::CLIPPED_PEAK, 0.98);
             }
+
+            // Glass-dark 2-line floating readout card with warm-amber left accent bar
+            let line1 = format!("{:.3} MHz", (cur_hz as f64) / 1_000_000.0);
+            let level_str = cur_db.map_or_else(|| "MISSING".to_owned(), |v| format!("{v:.2}"));
+            let line2 = format!(
+                "{level_str} {} · t = {:.2} s",
+                timeline.calibration().power_unit().display_label(),
+                (t_end_ns as f64) / 1_000_000_000.0,
+            );
+            let w1 = measure_text(&line1, 11.5);
+            let w2 = measure_text(&line2, 9.5);
+            let card_w = (w1.max(w2) + 26.0).round() as i32;
+            let card_h = 40;
+            // Avoid colliding with the top-left LIVE/MAX-HOLD micro-legend
+            let prefer_right = cx + 12 + card_w < plot_x + plot_w - 6;
+            let mut card_x = if prefer_right {
+                cx + 12
+            } else {
+                (cx - card_w - 12).max(plot_x + 6)
+            };
+            let card_y = if card_x < plot_x + 148 {
+                trace_y + 30
+            } else {
+                trace_y + 8
+            };
+            card_x = card_x.clamp(plot_x + 6, (plot_x + plot_w - card_w - 6).max(plot_x + 6));
+
+            fb.fill_rounded_rect_aa(
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                5.0,
+                Rgb8::new(0x10, 0x15, 0x1D),
+                0.91,
+                Some((Rgb8::new(0x36, 0x43, 0x55), 0.90)),
+            );
+            fb.fill_rect(card_x + 1, card_y + 5, 3, card_h - 10, accent);
+            fb.draw_text_aa(
+                (card_x + 12) as f32,
+                (card_y + 7) as f32,
+                &line1,
+                11.5,
+                1.40,
+                tokens::TEXT_PRIMARY,
+                0.98,
+            );
+            fb.draw_text_aa(
+                (card_x + 12) as f32,
+                (card_y + 23) as f32,
+                &line2,
+                9.5,
+                1.10,
+                tokens::TEXT_MUTED,
+                0.95,
+            );
         }
     }
 
@@ -2061,8 +2061,65 @@ fn find_nearest_sweep<'a>(
     best.map(|(r, _)| r)
 }
 
+/// Encode frames and their display times (ms) as an endlessly looping animated PNG.
+///
+/// Viewers without APNG support show the first frame.
+pub fn encode_apng(frames: &[(FrameBuffer, u16)]) -> Result<Vec<u8>, CoreError> {
+    let Some((first, _)) = frames.first() else {
+        return Err(CoreError::Render("animation has no frames".to_owned()));
+    };
+    let (width, height) = (first.width, first.height);
+    if frames
+        .iter()
+        .any(|(f, _)| (f.width, f.height) != (width, height))
+    {
+        return Err(CoreError::Render(
+            "animation frames differ in size".to_owned(),
+        ));
+    }
+    let mut out = png_header(width, height);
+    let mut actl = (frames.len() as u32).to_be_bytes().to_vec();
+    actl.extend_from_slice(&0u32.to_be_bytes()); // loop forever
+    write_png_chunk(&mut out, b"acTL", &actl);
+
+    let mut sequence = 0u32;
+    let mut next_sequence = || {
+        let s = sequence.to_be_bytes();
+        sequence += 1;
+        s
+    };
+    for (i, (frame, delay_ms)) in frames.iter().enumerate() {
+        let mut fctl = next_sequence().to_vec();
+        for v in [width, height, 0, 0] {
+            fctl.extend_from_slice(&v.to_be_bytes());
+        }
+        fctl.extend_from_slice(&delay_ms.to_be_bytes());
+        fctl.extend_from_slice(&1_000u16.to_be_bytes());
+        fctl.extend_from_slice(&[0, 0]); // keep the frame, replace every pixel
+        write_png_chunk(&mut out, b"fcTL", &fctl);
+        let data = compress_png_pixels(width, height, &frame.rgb);
+        if i == 0 {
+            write_png_chunk(&mut out, b"IDAT", &data);
+        } else {
+            let mut fdat = next_sequence().to_vec();
+            fdat.extend_from_slice(&data);
+            write_png_chunk(&mut out, b"fdAT", &fdat);
+        }
+    }
+    write_png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 /// Zero-dependency RFC 2083 PNG encoder using adaptive Sub/Up filtering + RFC 1951 fixed-Huffman LZ77.
 fn encode_png_rgb24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let mut out = png_header(width, height);
+    write_png_chunk(&mut out, b"IDAT", &compress_png_pixels(width, height, rgb));
+    write_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// Filter and compress RGB24 rows into one zlib stream.
+fn compress_png_pixels(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row_bytes = (width as usize) * 3;
     let mut filtered = Vec::with_capacity((row_bytes + 1) * (height as usize));
     let mut sub_row = vec![0u8; row_bytes];
@@ -2103,10 +2160,12 @@ fn encode_png_rgb24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
         }
     }
 
-    let zlib = encode_zlib_fixed_huffman(&filtered);
+    encode_zlib_fixed_huffman(&filtered)
+}
 
-    let mut out = Vec::with_capacity(64 + zlib.len());
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+/// PNG signature and `IHDR` for 8-bit RGB.
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10]; // PNG signature
 
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
@@ -2117,8 +2176,6 @@ fn encode_png_rgb24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     ihdr[11] = 0; // Filter 0
     ihdr[12] = 0; // Non-interlaced
     write_png_chunk(&mut out, b"IHDR", &ihdr);
-    write_png_chunk(&mut out, b"IDAT", &zlib);
-    write_png_chunk(&mut out, b"IEND", &[]);
     out
 }
 
@@ -2362,10 +2419,37 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{RenderConfig, render_ascii_preview, render_instrument, render_trace_svg};
+    use super::{
+        FrameBuffer, RenderConfig, encode_apng, render_ascii_preview, render_instrument,
+        render_trace_svg,
+    };
     use crate::fixture::generate_canonical_v1;
     use crate::palette::PaletteKind;
     use crate::sha256::sha256_hex;
+
+    #[test]
+    fn apng_numbers_its_chunks_and_rejects_mixed_sizes() {
+        let frame = |w| FrameBuffer::new(w, 2, crate::palette::tokens::CHASSIS);
+        let png = encode_apng(&[(frame(4), 100), (frame(4), 100), (frame(4), 3_000)]).unwrap();
+        let mut pos = 8;
+        let (mut kinds, mut sequence) = (Vec::new(), Vec::new());
+        while pos < png.len() {
+            let word = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+            let kind = String::from_utf8(png[pos + 4..pos + 8].to_vec()).unwrap();
+            if kind == "fcTL" || kind == "fdAT" {
+                sequence.push(word(pos + 8));
+            }
+            pos += 12 + word(pos) as usize;
+            kinds.push(kind);
+        }
+        assert_eq!(
+            kinds.join(" "),
+            "IHDR acTL fcTL IDAT fcTL fdAT fcTL fdAT IEND"
+        );
+        assert_eq!(sequence, [0, 1, 2, 3, 4]);
+        assert!(encode_apng(&[(frame(4), 100), (frame(5), 100)]).is_err());
+        assert!(encode_apng(&[]).is_err());
+    }
 
     #[test]
     fn headless_png_and_svg_renders_are_valid_compressed_and_deterministic() {

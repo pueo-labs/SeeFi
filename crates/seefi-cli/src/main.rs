@@ -2,10 +2,11 @@
 
 #![forbid(unsafe_code)]
 
+mod bench_cmds;
 mod repo_check;
 
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -16,11 +17,13 @@ use seefi_core::CORE_SCHEMA_VERSION;
 use seefi_core::csi::{AbstainReason, MotionVerdict};
 use seefi_core::csi_eval::{evaluate_cross_day_suite, format_eval_table, render_csi_eval_svg};
 use seefi_core::csi_fixture::generate_synthetic_csi_bank;
-use seefi_core::csi_frame::parse_esp_csi_csv;
+use seefi_core::csi_frame::{format_wifi6_csi_row, parse_esp_csi_csv};
 use seefi_core::fixture::{generate_canonical_v1, generate_faults_v1};
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
 use seefi_core::holography::{SPEED_OF_LIGHT_MPS, verify_holography_suite};
-use seefi_core::live_csi::{format_csi_bench_receipt_json, ingest_esp_csi_stream};
+use seefi_core::live_csi::{
+    CsiStreamLimits, format_csi_bench_receipt_json, ingest_esp_csi_stream, stream_esp_csi,
+};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveSessionOptions, LiveSweepSession};
 use seefi_core::localize::{
     DfBearingObservation, run_canonical_localization, solve_bearing_triangulation_2d,
@@ -35,7 +38,7 @@ use seefi_core::render::{
 use seefi_core::replay::{read_paired_replay, write_paired_replay};
 use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
 use seefi_core::rti_ingest::{
-    generate_mock_rti_mesh_lines, ingest_rti_mesh_stream, parse_room_topology_json,
+    MIN_ONLINE_LINK_FRACTION, generate_mock_rti_mesh_lines, ingest_rti_mesh_stream,
 };
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_canonical_fresnel_3d};
 use seefi_core::scene_holography::{Holography3DConfig, render_canonical_holography_3d};
@@ -165,6 +168,49 @@ fn print_help() {
     println!(
         "                                          Localize emitter from x_m,y_m,rssi_dbm CSV (Gudmundson CRLB)"
     );
+    println!();
+    println!("BENCH QUALIFICATION (owned hardware; see docs/bench-*.md):");
+    println!("  live-csi ... --record-out <FILE.seefi-csi> --label <LABEL> [--max-seconds <N>]");
+    println!("                                          Also record an amplitude-only CSI session");
+    println!("  csi-freeze --primary <DETECTOR> --out <FILE.seefi-freeze> <QUIET_SESSION>...");
+    println!(
+        "                                          Freeze the four detectors on Day-1 sessions"
+    );
+    println!("  csi-qualify --frozen <FILE> --manifest <CSV> [--report-out <TXT>]");
+    println!(
+        "                                          Score blind holdout sessions (file,onset_ms)"
+    );
+    println!("  hackrf-cw <META_JSON> --cw-mhz <F>      Check frequency against a known CW source");
+    println!("  hackrf-linearity <STEPS_CSV> --cw-mhz <F>");
+    println!(
+        "                                          Fit level against input_db,meta_json steps"
+    );
+    println!("  hackrf-disconnect <META_JSON>           Confirm an unplug was recorded as a gap");
+    println!(
+        "  rti-soak --source-file <PATH|-> [--room <JSON>] [--cycle-hz <F>] [--cal-samples <N>]"
+    );
+    println!("                                          Audit a still-room mesh log");
+    println!(
+        "  rti-accuracy --source-file <PATH|-> --truth <CSV> [--room <JSON>] [--cal-samples <N>]"
+    );
+    println!("  rti-accuracy --simulate-noise-db <DB>");
+    println!("                                          Audit position error and ring coverage");
+    println!("  array-phase --source-file <PATH|-> [--recal-min <MIN>]");
+    println!(
+        "                                          Audit channel phase drift (unix_ms,phase0,...)"
+    );
+    println!("  kraken-fix <LOG_CSV>... [--freq-hz <HZ>] [--sigma-deg <DEG>]");
+    println!("                                          Triangulate KrakenSDR bearing logs");
+    println!("  render-capture <META_JSON> --out <PNG> [--from-ms N] [--to-ms N] [--frames N]");
+    println!("                 [--hold-ms N] [--cursor-mhz F] [--width W] [--height H]");
+    println!("                                          Render a short animated PNG of a replay");
+    println!("  field-rti <DATASET_DIR> [--metric rss|first-path] [--average <N>]");
+    println!("  field-csi <DATASET_DIR>");
+    println!(
+        "                                          Test on published recordings of real people"
+    );
+    println!("  verify-bench-tools                      Rehearse these tools on synthetic input");
+    println!();
     println!("  --help | --version                      Show help or version");
 }
 
@@ -178,10 +224,10 @@ fn print_status() {
         "  track1_spectrum:    ready (synthetic fixtures, paired replay, hackrf_sweep CSV/live, PNG/SVG)"
     );
     println!(
-        "  spatial_3d_modes:   ready (Modes 2-6: Terrain, RTI, FTM+MUSIC, Fresnel EM, 3D Wi-Fi Holography)"
+        "  spatial_3d_modes:   ready (Modes 2-7: Terrain, RTI, FTM+MUSIC, Fresnel EM, Holography, Passive Radar)"
     );
     println!(
-        "  desktop_ui:         ready (seefi-ui 6-mode clickable workstation, winit + softbuffer)"
+        "  desktop_ui:         ready (seefi-ui 7-mode clickable workstation, winit + softbuffer)"
     );
     println!(
         "  live_wifi_scan:     ready (zero-hardware 3-OS Wi-Fi scanner & walk-around AP localizer)"
@@ -194,6 +240,9 @@ fn print_status() {
     );
     println!(
         "  csi_offline_gate:   ready (Gate G4: 4 frozen non-ML baselines, Garwood/Clopper-Pearson CI)"
+    );
+    println!(
+        "  bench_tools:        ready (CSI record/freeze/qualify, HackRF CW/linearity, RTI soak/accuracy, array phase, KrakenSDR fix)"
     );
     println!(
         "  hardware_bench:     Gate G3 CW-calibrated & ESP32 CSI/RTI physical lab qualification open"
@@ -503,10 +552,10 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     }
 
     let tl = read_paired_replay(&meta).map_err(|e| e.to_string())?;
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
     let is_svg = out_path
@@ -1473,32 +1522,38 @@ fn cmd_import_esp_csi(args: &[String]) -> Result<(), String> {
 
 fn cmd_live_csi(args: &[String]) -> Result<(), String> {
     let source_spec = parse_flag_value(args, "--source-file").unwrap_or("-");
-    let max_frames = parse_flag_value(args, "--max-frames")
-        .unwrap_or("200")
-        .parse::<usize>()
-        .map_err(|_| "invalid --max-frames".to_owned())?;
-    let channel = parse_flag_value(args, "--channel")
-        .unwrap_or("36")
-        .parse::<u16>()
-        .map_err(|_| "invalid --channel".to_owned())?;
+    let max_seconds = bench_cmds::flag(args, "--max-seconds")?;
+    let limits = CsiStreamLimits {
+        // A time limit alone should not also stop at the short default frame count.
+        max_frames: bench_cmds::flag(args, "--max-frames")?.unwrap_or(if max_seconds.is_some() {
+            usize::MAX
+        } else {
+            200
+        }),
+        max_seconds,
+    };
+    let channel = bench_cmds::flag(args, "--channel")?.unwrap_or(36);
     let receipt_out = parse_flag_value(args, "--receipt-out").map(PathBuf::from);
     let session_id = parse_flag_value(args, "--session-id").unwrap_or("csi-live-session");
 
-    let (_frames, summary) = if source_spec == "-" {
-        let stdin = io::stdin();
-        ingest_esp_csi_stream(stdin.lock(), SourceKind::Live, channel, max_frames)
-    } else {
-        let file =
-            File::open(source_spec).map_err(|e| format!("failed to open {source_spec}: {e}"))?;
-        ingest_esp_csi_stream(BufReader::new(file), SourceKind::Live, channel, max_frames)
+    let (reader, source) = bench_cmds::open_stream(source_spec)?;
+    let summary = match parse_flag_value(args, "--record-out") {
+        Some(out) => {
+            let label = parse_flag_value(args, "--label")
+                .ok_or_else(|| "--record-out needs --label".to_owned())?;
+            let out = Path::new(out);
+            bench_cmds::record_csi(reader, source, channel, limits, session_id, label, out)?
+        }
+        None => stream_esp_csi(reader, source, channel, limits, |_| Ok(()))
+            .map_err(|e| e.to_string())?,
     };
 
-    let json = format_csi_bench_receipt_json(session_id, SourceKind::Live, &summary);
+    let json = format_csi_bench_receipt_json(session_id, source, &summary);
     if let Some(path) = receipt_out {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         fs::write(&path, json.as_bytes()).map_err(|e| e.to_string())?;
         eprintln!("wrote aggregate CSI receipt: {}", path.display());
@@ -1511,11 +1566,9 @@ fn cmd_mock_esp_csi() -> ExitCode {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "I (50) esp-csi: channel=36 bw=20MHz rate=200Hz");
     for seq in 1u64..=10 {
-        let ts_us = 1_000_000 + seq * 5_000;
-        let _ = writeln!(
-            out,
-            "CSI_DATA,{seq},AA:BB:CC:DD:EE:FF,-44,11,0,0,0,0,0,0,0,36,0,0,18,2,{ts_us},128,[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]"
-        );
+        let ts_us = 1_000_000 + seq as u32 * 5_000;
+        let iq: Vec<i16> = (1..=16).collect();
+        let _ = writeln!(out, "{}", format_wifi6_csi_row(seq, ts_us, 18, 2, &iq));
     }
     let _ = out.flush();
     ExitCode::SUCCESS
@@ -1535,7 +1588,8 @@ fn run_verify_csi_stream() -> Result<(), String> {
         .stdout
         .take()
         .ok_or_else(|| "mock esp-csi stdout unavailable".to_owned())?;
-    let (frames, summary) = ingest_esp_csi_stream(BufReader::new(stdout), SourceKind::Live, 36, 50);
+    let (frames, summary) = ingest_esp_csi_stream(BufReader::new(stdout), SourceKind::Live, 36, 50)
+        .map_err(|e| e.to_string())?;
     let _ = child.wait();
 
     if frames.len() != 10 || summary.macs_scrubbed != 10 {
@@ -1561,7 +1615,6 @@ fn run_verify_csi_stream() -> Result<(), String> {
 
 fn cmd_live_rti(args: &[String]) -> Result<(), String> {
     let source_spec = parse_flag_value(args, "--source-file").unwrap_or("-");
-    let room_json = parse_flag_value(args, "--room").map(PathBuf::from);
     let max_packets = parse_flag_value(args, "--max-packets")
         .map(|s| {
             s.parse::<usize>()
@@ -1574,40 +1627,17 @@ fn cmd_live_rti(args: &[String]) -> Result<(), String> {
         .map_err(|_| "invalid --cal-samples".to_owned())?;
     let render_out = parse_flag_value(args, "--render-out").map(PathBuf::from);
 
-    let solver = if let Some(path) = room_json {
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let topo = parse_room_topology_json(&text).map_err(|e| e.to_string())?;
-        RtiSolver::build(topo.room, topo.nodes, 36, 30, 0.14, 0.85, 0.22)
-            .map_err(|e| e.to_string())?
-    } else {
-        RtiSolver::build_default(RtiRoomGeometry::default()).map_err(|e| e.to_string())?
-    };
-
-    let summary = if source_spec == "-" {
-        let stdin = io::stdin();
-        ingest_rti_mesh_stream(
-            stdin.lock(),
-            solver.clone(),
-            SourceKind::Live,
-            max_packets,
-            cal_samples,
-            2500,
-        )
-        .map_err(|e| e.to_string())?
-    } else {
-        let file =
-            File::open(source_spec).map_err(|e| format!("failed to open {source_spec}: {e}"))?;
-        ingest_rti_mesh_stream(
-            BufReader::new(file),
-            solver.clone(),
-            SourceKind::Live,
-            max_packets,
-            cal_samples,
-            2500,
-        )
-        .map_err(|e| e.to_string())?
-    };
+    let solver = bench_cmds::solver_for(args)?;
+    let (reader, source) = bench_cmds::open_stream(source_spec)?;
+    let summary = ingest_rti_mesh_stream(
+        reader,
+        solver.clone(),
+        source,
+        max_packets,
+        cal_samples,
+        2500,
+    )
+    .map_err(|e| e.to_string())?;
 
     println!(
         "LIVE RTI MESH SUMMARY (source={}, packets={}, malformed={}, calibrated={}/{}, frames={})",
@@ -1619,6 +1649,9 @@ fn cmd_live_rti(args: &[String]) -> Result<(), String> {
         summary.frames_reconstructed,
     );
     if let Some(recon) = &summary.last_reconstruction {
+        if (recon.online_links as f64) < MIN_ONLINE_LINK_FRACTION * solver.links.len() as f64 {
+            println!("  status: unavailable (too few links online to describe the room)");
+        }
         println!(
             "  online_links: {}/{}  max_atten: {:.2} dB/m  hotspots: {}",
             recon.online_links,
@@ -1852,6 +1885,16 @@ fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+fn exit_with(prefix: &str, result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{prefix}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -2068,6 +2111,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("csi-freeze") => exit_with("error", bench_cmds::cmd_csi_freeze(&args[1..])),
+        Some("csi-qualify") => exit_with("error", bench_cmds::cmd_csi_qualify(&args[1..])),
+        Some("hackrf-cw") => exit_with("error", bench_cmds::cmd_hackrf_cw(&args[1..])),
+        Some("hackrf-linearity") => {
+            exit_with("error", bench_cmds::cmd_hackrf_linearity(&args[1..]))
+        }
+        Some("hackrf-disconnect") => {
+            exit_with("error", bench_cmds::cmd_hackrf_disconnect(&args[1..]))
+        }
+        Some("rti-soak") => exit_with("error", bench_cmds::cmd_rti_soak(&args[1..])),
+        Some("rti-accuracy") => exit_with("error", bench_cmds::cmd_rti_accuracy(&args[1..])),
+        Some("array-phase") => exit_with("error", bench_cmds::cmd_array_phase(&args[1..])),
+        Some("field-csi") => exit_with("error", bench_cmds::cmd_field_csi(&args[1..])),
+        Some("field-rti") => exit_with("error", bench_cmds::cmd_field_rti(&args[1..])),
+        Some("kraken-fix") => exit_with("error", bench_cmds::cmd_kraken_fix(&args[1..])),
+        Some("render-capture") => exit_with("error", bench_cmds::cmd_render_capture(&args[1..])),
+        Some("verify-bench-tools") => exit_with("FAIL", bench_cmds::run_verify_bench_tools()),
         Some("__mock-rti-mesh") => cmd_mock_rti_mesh(),
         Some("__mock-esp-csi") => cmd_mock_esp_csi(),
         Some("__mock-hackrf") => cmd_mock_hackrf(args.get(1).map_or("", String::as_str)),

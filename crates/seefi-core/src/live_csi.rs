@@ -7,9 +7,10 @@
 use std::io::BufRead;
 
 use crate::CORE_SCHEMA_VERSION;
-use crate::csi_frame::{CsiFrame, EspCsiParseStats, parse_esp_csi_line};
+use crate::csi_frame::{CsiFrame, EspCsiParseStats, EspCsiParser};
+use crate::error::CoreError;
 use crate::provenance::SourceKind;
-use crate::sha256::sha256_hex;
+use crate::sha256::{Sha256, bytes_to_hex};
 
 /// Aggregate-only telemetry summary of a bounded foreground `ESP-CSI` stream session.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,92 +29,133 @@ pub struct LiveCsiStreamSummary {
     pub agc_gain_range: Option<(i8, i8)>,
     /// Observed minimum and maximum `fft_gain_db` values, if exposed by firmware.
     pub fft_gain_range: Option<(i8, i8)>,
+    /// Rows rejected as truncated, garbled, or in an unknown layout.
+    pub corrupt_frames: usize,
+    /// Frames rejected for a subcarrier count different from the first frame.
+    pub shape_mismatches: usize,
+    /// Device clock restarts observed (32-bit wrap is handled and not counted).
+    pub clock_resets: usize,
     /// SHA-256 hex digest over deterministic frame timestamps & L2-normalized amplitude summaries.
     pub aggregate_sha256: String,
 }
 
-/// Ingest up to `max_frames` `ESP-CSI` lines from a buffered reader, scrubbing MACs at the boundary.
-pub fn ingest_esp_csi_stream<R: BufRead>(
+/// Limits on one foreground CSI stream session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsiStreamLimits {
+    /// Stop after this many valid frames.
+    pub max_frames: usize,
+    /// Stop once the device clock has advanced this many seconds.
+    pub max_seconds: Option<u64>,
+}
+
+/// Stream `ESP-CSI` lines, passing each valid frame to `on_frame` without buffering the session.
+///
+/// Serial noise is not UTF-8, so lines are read as bytes and decoded lossily; a noisy line is
+/// skipped rather than ending the session. A real read error is returned.
+pub fn stream_esp_csi<R, F>(
     mut reader: R,
     source: SourceKind,
     default_channel: u16,
-    max_frames: usize,
-) -> (Vec<CsiFrame>, LiveCsiStreamSummary) {
-    let mut frames = Vec::new();
-    let mut total_stats = EspCsiParseStats::default();
-    let mut line = String::new();
-    let mut first_ts_us: Option<u64> = None;
-
-    while frames.len() < max_frames {
+    limits: CsiStreamLimits,
+    mut on_frame: F,
+) -> Result<LiveCsiStreamSummary, CoreError>
+where
+    R: BufRead,
+    F: FnMut(&CsiFrame) -> Result<(), CoreError>,
+{
+    let mut parser = EspCsiParser::new(source, default_channel);
+    let mut acc = StreamAccumulator::default();
+    let mut line = Vec::new();
+    while acc.frames < limits.max_frames {
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if let Some(frame) = parse_esp_csi_line(
-                    &line,
-                    source,
-                    default_channel,
-                    &mut first_ts_us,
-                    frames.len(),
-                    &mut total_stats,
-                ) {
-                    frames.push(frame);
-                }
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| CoreError::Io(format!("CSI stream read failed: {e}")))?;
+        if read == 0 {
+            break;
+        }
+        if let Some(frame) = parser.parse_line(&String::from_utf8_lossy(&line)) {
+            acc.push(&frame);
+            on_frame(&frame)?;
+            if limits
+                .max_seconds
+                .is_some_and(|s| acc.last_ns >= s.saturating_mul(1_000_000_000))
+            {
+                break;
             }
         }
     }
-
-    let summary = summarize_ingested_frames(&frames, total_stats);
-    (frames, summary)
+    Ok(acc.finish(parser.stats))
 }
 
-fn summarize_ingested_frames(frames: &[CsiFrame], stats: EspCsiParseStats) -> LiveCsiStreamSummary {
-    let subcarriers_per_frame = frames.first().map_or(0, |f| f.subcarriers().len());
-    let effective_rate_hz = match (frames.first(), frames.last()) {
-        (Some(a), Some(b)) if frames.len() >= 2 => {
-            let dt_ns = b
-                .timestamp
-                .monotonic
-                .as_ns()
-                .saturating_sub(a.timestamp.monotonic.as_ns());
-            if dt_ns > 0 {
-                ((frames.len() - 1) as f64) / ((dt_ns as f64) / 1_000_000_000.0)
-            } else {
-                0.0
-            }
-        }
-        _ => 0.0,
+/// Ingest up to `max_frames` `ESP-CSI` lines into memory, scrubbing MACs at the boundary.
+pub fn ingest_esp_csi_stream<R: BufRead>(
+    reader: R,
+    source: SourceKind,
+    default_channel: u16,
+    max_frames: usize,
+) -> Result<(Vec<CsiFrame>, LiveCsiStreamSummary), CoreError> {
+    let mut frames = Vec::new();
+    let limits = CsiStreamLimits {
+        max_frames,
+        max_seconds: None,
     };
+    let summary = stream_esp_csi(reader, source, default_channel, limits, |f| {
+        frames.push(f.clone());
+        Ok(())
+    })?;
+    Ok((frames, summary))
+}
 
-    let mut agc_min: Option<i8> = None;
-    let mut agc_max: Option<i8> = None;
-    let mut fft_min: Option<i8> = None;
-    let mut fft_max: Option<i8> = None;
-    let mut digest_bytes = Vec::with_capacity(frames.len() * 16);
+#[derive(Default)]
+struct StreamAccumulator {
+    frames: usize,
+    subcarriers: usize,
+    last_ns: u64,
+    agc: Option<(i8, i8)>,
+    fft: Option<(i8, i8)>,
+    digest: Sha256,
+}
 
-    for f in frames {
-        digest_bytes.extend_from_slice(&f.timestamp.monotonic.as_ns().to_le_bytes());
+impl StreamAccumulator {
+    fn push(&mut self, f: &CsiFrame) {
+        let widen = |range: Option<(i8, i8)>, v: Option<i8>| match (range, v) {
+            (Some((lo, hi)), Some(v)) => Some((lo.min(v), hi.max(v))),
+            (None, Some(v)) => Some((v, v)),
+            (r, None) => r,
+        };
+        if self.frames == 0 {
+            self.subcarriers = f.subcarriers().len();
+        }
+        self.frames += 1;
+        self.last_ns = f.timestamp.monotonic.as_ns();
+        self.agc = widen(self.agc, f.agc_gain_db);
+        self.fft = widen(self.fft, f.fft_gain_db);
         let norm_sum: f64 = f.normalized_amplitudes().into_iter().sum();
-        digest_bytes.extend_from_slice(&(norm_sum as f32).to_le_bytes());
-        if let Some(a) = f.agc_gain_db {
-            agc_min = Some(agc_min.map_or(a, |m| m.min(a)));
-            agc_max = Some(agc_max.map_or(a, |m| m.max(a)));
-        }
-        if let Some(g) = f.fft_gain_db {
-            fft_min = Some(fft_min.map_or(g, |m| m.min(g)));
-            fft_max = Some(fft_max.map_or(g, |m| m.max(g)));
-        }
+        self.digest.update(&self.last_ns.to_le_bytes());
+        self.digest.update(&(norm_sum as f32).to_le_bytes());
     }
 
-    LiveCsiStreamSummary {
-        frames_ingested: frames.len(),
-        lines_skipped: stats.lines_skipped,
-        macs_scrubbed: stats.macs_scrubbed,
-        subcarriers_per_frame,
-        effective_rate_hz,
-        agc_gain_range: agc_min.zip(agc_max),
-        fft_gain_range: fft_min.zip(fft_max),
-        aggregate_sha256: sha256_hex(&digest_bytes),
+    fn finish(self, stats: EspCsiParseStats) -> LiveCsiStreamSummary {
+        // The parser's first frame is always at 0 ns.
+        let effective_rate_hz = if self.last_ns > 0 {
+            (self.frames - 1) as f64 / (self.last_ns as f64 / 1e9)
+        } else {
+            0.0
+        };
+        LiveCsiStreamSummary {
+            frames_ingested: self.frames,
+            lines_skipped: stats.lines_skipped,
+            macs_scrubbed: stats.macs_scrubbed,
+            subcarriers_per_frame: self.subcarriers,
+            effective_rate_hz,
+            agc_gain_range: self.agc,
+            fft_gain_range: self.fft,
+            corrupt_frames: stats.corrupt_frames,
+            shape_mismatches: stats.shape_mismatches,
+            clock_resets: stats.clock_resets,
+            aggregate_sha256: bytes_to_hex(&self.digest.finalize()),
+        }
     }
 }
 
@@ -155,6 +197,9 @@ pub fn format_csi_bench_receipt_json(
   \"frames_ingested\": {},\n\
   \"lines_skipped\": {},\n\
   \"macs_scrubbed_at_boundary\": {},\n\
+  \"corrupt_frames\": {},\n\
+  \"shape_mismatches\": {},\n\
+  \"clock_resets\": {},\n\
   \"subcarriers_per_frame\": {},\n\
   \"effective_rate_hz\": {:.2},\n\
   \"agc_gain_db_range\": {agc_str},\n\
@@ -165,6 +210,9 @@ pub fn format_csi_bench_receipt_json(
         summary.frames_ingested,
         summary.lines_skipped,
         summary.macs_scrubbed,
+        summary.corrupt_frames,
+        summary.shape_mismatches,
+        summary.clock_resets,
         summary.subcarriers_per_frame,
         summary.effective_rate_hz,
         summary.aggregate_sha256,
@@ -176,39 +224,42 @@ pub fn format_csi_bench_receipt_json(
 mod tests {
     use std::io::Cursor;
 
+    use crate::csi_frame::format_wifi6_csi_row;
+
     use super::{format_csi_bench_receipt_json, ingest_esp_csi_stream};
     use crate::provenance::SourceKind;
 
     #[test]
     fn streaming_esp_csi_ingestor_scrubs_macs_and_produces_aggregate_receipt() {
-        let stream = "\
-I (100) esp-csi: boot\n\
-CSI_DATA,1,DE:AD:BE:EF:00:01,-42,11,0,0,0,0,0,0,0,36,0,0,18,2,1000000,128,[1,2,3,4,5,6,7,8]\n\
-CSI_DATA,2,DE:AD:BE:EF:00:01,-42,11,0,0,0,0,0,0,0,36,0,0,19,2,1005000,128,[2,3,4,5,6,7,8,9]\n\
-CSI_DATA,3,DE:AD:BE:EF:00:01,-42,11,0,0,0,0,0,0,0,36,0,0,18,3,1010000,128,[1,3,3,5,5,7,7,9]\n";
+        let mut stream = b"I (100) esp-csi: boot\n\xff\xfe serial noise\n".to_vec();
+        for (i, (agc, fft)) in [(18, 2), (19, 2), (18, 3)].into_iter().enumerate() {
+            let iq: Vec<i16> = (1..=8).map(|v| v + i as i16).collect();
+            let row = format_wifi6_csi_row(1, 1_000_000 + i as u32 * 5_000, agc, fft, &iq);
+            stream.extend_from_slice(row.as_bytes());
+            stream.push(b'\n');
+        }
 
         let (frames, summary) =
-            ingest_esp_csi_stream(Cursor::new(stream.as_bytes()), SourceKind::Live, 36, 100);
+            ingest_esp_csi_stream(Cursor::new(stream), SourceKind::Live, 36, 100).unwrap();
         assert_eq!(frames.len(), 3);
         assert_eq!(summary.macs_scrubbed, 3);
-        assert_eq!(summary.lines_skipped, 1);
+        assert_eq!(summary.lines_skipped, 2);
         assert_eq!(summary.agc_gain_range, Some((18, 19)));
         assert_eq!(summary.fft_gain_range, Some((2, 3)));
 
         let json = format_csi_bench_receipt_json("esp32-mock-01", SourceKind::Live, &summary);
         assert!(json.contains("\"mac_addresses_retained\": false"));
-        assert!(!json.contains("DE:AD:BE:EF"));
+        assert!(!json.contains("AA:BB:CC"));
     }
 
     #[test]
     fn streaming_esp_csi_preserves_hardware_timestamps_and_escapes_session_id() {
         // 25 ms spacing = 40.0 Hz (must not be rewritten to synthetic 5 ms / 200 Hz).
-        let stream = "\
-CSI_DATA,1,AA:BB:CC:DD:EE:FF,-40,11,0,0,0,0,0,0,0,36,0,0,18,2,2000000,128,[1,2,3,4,5,6,7,8]\n\
-CSI_DATA,2,AA:BB:CC:DD:EE:FF,-40,11,0,0,0,0,0,0,0,36,0,0,18,2,2025000,128,[1,2,3,4,5,6,7,8]\n\
-CSI_DATA,3,AA:BB:CC:DD:EE:FF,-40,11,0,0,0,0,0,0,0,36,0,0,18,2,2050000,128,[1,2,3,4,5,6,7,8]\n";
+        let stream = [2_000_000u32, 2_025_000, 2_050_000]
+            .map(|ts| format_wifi6_csi_row(1, ts, 18, 2, &[1, 2, 3, 4, 5, 6, 7, 8]))
+            .join("\n");
         let (frames, summary) =
-            ingest_esp_csi_stream(Cursor::new(stream.as_bytes()), SourceKind::Live, 36, 100);
+            ingest_esp_csi_stream(Cursor::new(stream), SourceKind::Live, 36, 100).unwrap();
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0].timestamp.monotonic.as_ns(), 0);
         assert_eq!(frames[1].timestamp.monotonic.as_ns(), 25_000_000);

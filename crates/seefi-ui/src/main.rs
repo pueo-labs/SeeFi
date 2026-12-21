@@ -1249,7 +1249,7 @@ fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
-fn bench_3d_scene<F: FnMut(usize) -> Result<FrameBuffer, String>>(
+fn bench_scene<F: FnMut(usize) -> Result<FrameBuffer, String>>(
     name: &str,
     w: u32,
     h: u32,
@@ -1277,7 +1277,6 @@ fn bench_3d_scene<F: FnMut(usize) -> Result<FrameBuffer, String>>(
 }
 
 fn run_bench_mode() -> Result<(), String> {
-    let (spec, tl) = generate_canonical_v1().map_err(|e| e.to_string())?;
     println!(
         "SEEFI-UI GATE G2 HEADLESS BENCHMARK (winit + softbuffer shared CPU 2D & 3D rasterizer)"
     );
@@ -1285,6 +1284,16 @@ fn run_bench_mode() -> Result<(), String> {
         "======================================================================================"
     );
 
+    bench_2d()?;
+    bench_3d_field_modes()?;
+    bench_3d_wave_modes()?;
+    check_headless_parity()?;
+    println!("PASS: Gate G2 headless 2D + 3D benchmark & parity verified.");
+    Ok(())
+}
+
+fn bench_2d() -> Result<(), String> {
+    let (spec, tl) = generate_canonical_v1().map_err(|e| e.to_string())?;
     let profiles = [
         ("compact-800x600", 800u32, 600u32, PaletteKind::RadioLight),
         ("hero-1440x860", 1440, 860, PaletteKind::RadioLight),
@@ -1314,13 +1323,32 @@ fn run_bench_mode() -> Result<(), String> {
         );
     }
 
-    // 3D interactive software-rasterizer benchmark across all 4 modes at 1280x760
+    // Zoom responsiveness: every frame narrows the frequency view, so nothing can be reused.
+    bench_scene("2d-zoom", 1440, 860, 60, |i| {
+        let half = spec.bin_width_hz * (400 - 6 * i as u64);
+        let view = FrequencyRange::try_new(
+            Hz::from_hz(spec.hop_from_hz - half),
+            Hz::from_hz(spec.hop_from_hz + half),
+        )
+        .map_err(|e| e.to_string())?;
+        let cfg = RenderConfig {
+            freeze_at_ms: Some(12_000),
+            freq_view: Some(view),
+            ..RenderConfig::default()
+        };
+        render_instrument(&tl, cfg).map_err(|e| e.to_string())
+    })?;
+    Ok(())
+}
+
+/// Terrain, RTI, and emitter scenes at 1280x760.
+fn bench_3d_field_modes() -> Result<(), String> {
+    let (_, tl) = generate_canonical_v1().map_err(|e| e.to_string())?;
     let (w3, h3) = (1280u32, 760u32);
     let rti_solver =
         RtiSolver::build_default(RtiRoomGeometry::default()).map_err(|e| e.to_string())?;
-    let fresnel_model = FresnelLinkModel::canonical_2437mhz();
 
-    bench_3d_scene("3d-terrain", w3, h3, 12, |i| {
+    bench_scene("3d-terrain", w3, h3, 12, |i| {
         let mut cfg = Terrain3DConfig {
             width: w3,
             height: h3,
@@ -1329,7 +1357,7 @@ fn run_bench_mode() -> Result<(), String> {
         cfg.camera.yaw_deg += (i as f32) * 3.0;
         render_terrain_3d(&tl, cfg).map_err(|e| e.to_string())
     })?;
-    bench_3d_scene("3d-rti-wall", w3, h3, 12, |i| {
+    bench_scene("3d-rti-wall", w3, h3, 12, |i| {
         let t = (i as f32) * 0.15;
         let deltas =
             rti_solver.simulate_link_deltas(&canonical_rti_scatterers(t), 0.16, 0x5EEF + i as u64);
@@ -1348,7 +1376,7 @@ fn run_bench_mode() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
     })?;
-    bench_3d_scene("3d-emitters", w3, h3, 12, |i| {
+    bench_scene("3d-emitters", w3, h3, 12, |i| {
         let t = (i as f32) * 0.15;
         let frame = run_canonical_localization(t, 0.14).map_err(|e| e.to_string())?;
         render_emitters_3d(
@@ -1362,7 +1390,14 @@ fn run_bench_mode() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
     })?;
-    bench_3d_scene("3d-fresnel-em", w3, h3, 12, |i| {
+    Ok(())
+}
+
+/// Fresnel, holography, and passive radar scenes at 1280x760.
+fn bench_3d_wave_modes() -> Result<(), String> {
+    let (w3, h3) = (1280u32, 760u32);
+    let fresnel_model = FresnelLinkModel::canonical_2437mhz();
+    bench_scene("3d-fresnel-em", w3, h3, 12, |i| {
         render_fresnel_3d(
             &fresnel_model,
             Fresnel3DConfig {
@@ -1375,7 +1410,7 @@ fn run_bench_mode() -> Result<(), String> {
         .map_err(|e| e.to_string())
     })?;
     let (holo_bench, _, axial_bench) = run_canonical_holography(2.00).map_err(|e| e.to_string())?;
-    bench_3d_scene("3d-holography", w3, h3, 12, |i| {
+    bench_scene("3d-holography", w3, h3, 12, |i| {
         let focus = 1.90 + ((i % 5) as f32) * 0.05;
         let recon = reconstruct_asm_2d(&holo_bench, focus, true).map_err(|e| e.to_string())?;
         render_holography_3d(
@@ -1394,7 +1429,7 @@ fn run_bench_mode() -> Result<(), String> {
     })?;
     let radar_bench = run_canonical_passive_radar(RadarFixtureKind::TwinBladeRotor, 0.0)
         .map_err(|e| e.to_string())?;
-    bench_3d_scene("3d-radar", w3, h3, 12, |i| {
+    bench_scene("3d-radar", w3, h3, 12, |i| {
         let mut cfg = Radar3DConfig {
             width: w3,
             height: h3,
@@ -1404,7 +1439,11 @@ fn run_bench_mode() -> Result<(), String> {
         cfg.camera.yaw_deg += (i as f32) * 2.5;
         render_radar_3d(&radar_bench, cfg).map_err(|e| e.to_string())
     })?;
+    Ok(())
+}
 
+fn check_headless_parity() -> Result<(), String> {
+    let (spec, tl) = generate_canonical_v1().map_err(|e| e.to_string())?;
     let parity_cfg = RenderConfig {
         width: 1440,
         height: 860,
@@ -1423,7 +1462,6 @@ fn run_bench_mode() -> Result<(), String> {
         "  parity-check     1440x860  frozen_png_sha256={}",
         &sha[..16]
     );
-    println!("PASS: Gate G2 headless 2D + 3D benchmark & parity verified.");
     Ok(())
 }
 
@@ -1794,10 +1832,26 @@ fn main() -> ExitCode {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::run_bench_mode;
+    use super::{bench_2d, bench_3d_field_modes, bench_3d_wave_modes, check_headless_parity};
+
+    // Every part of `--bench`, as separate tests so they run in parallel.
+    #[test]
+    fn gate_g2_2d_and_zoom_bench_runs() {
+        bench_2d().unwrap();
+    }
 
     #[test]
-    fn gate_g2_headless_bench_and_parity_succeed() {
-        assert!(run_bench_mode().is_ok());
+    fn gate_g2_3d_field_bench_runs() {
+        bench_3d_field_modes().unwrap();
+    }
+
+    #[test]
+    fn gate_g2_3d_wave_bench_runs() {
+        bench_3d_wave_modes().unwrap();
+    }
+
+    #[test]
+    fn gate_g2_headless_parity_holds() {
+        check_headless_parity().unwrap();
     }
 }

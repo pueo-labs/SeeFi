@@ -6,6 +6,9 @@
 //!   then `2405-2410`, `2415-2420`); naive `hz_low < prev_hz_low` sweep splitting breaks every sweep.
 //! - Mid-sweep timestamp drift and dropped sub-bands are handled sparsely (`BinSample::Missing`),
 //!   never crashing or filling dropouts with `0.0`.
+//! - Output bin `i` is FFT bin `1 + 5N/8 + i`, centered at `hz_low + (i + 1) * width`, so ranges
+//!   are shifted up one bin. SeeFi places bin `i` at `range.low() + i * width` everywhere.
+//! - Timestamps are the computer's local time without a zone, so only elapsed time is kept.
 //! - Imported sweeps are always marked `SourceKind::Replay` + `CalibrationState::Uncalibrated`
 //!   (`PowerUnit::UncalibratedDbfsRel`), never `dBm`.
 
@@ -16,7 +19,6 @@ use crate::provenance::SourceKind;
 use crate::spectrum::{AcquisitionGap, BinSample, GapReason, SpectrumTimeline, SweepRow};
 use crate::units::{
     CalibrationState, FrequencyRange, Hz, MonotonicNs, TimestampPair, TimestampProvenance,
-    WallTimeUtcNs,
 };
 
 /// Configuration for assembling `hackrf_sweep` CSV lines into unified `SpectrumTimeline` sweeps.
@@ -50,7 +52,9 @@ pub struct HackRfImportStats {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CsvChunk {
-    pub(crate) wall_utc_ns: i64,
+    /// Local wall time. Only differences between rows are meaningful.
+    pub(crate) wall_local_ns: i64,
+    /// Center frequency of the first bin.
     pub(crate) hz_low: u64,
     pub(crate) hz_high: u64,
     pub(crate) bin_width_hz: u64,
@@ -136,7 +140,7 @@ pub fn import_hackrf_sweep_csv(
 
     let origin_wall_ns = sweeps_raw[0]
         .iter()
-        .map(|c| c.wall_utc_ns)
+        .map(|c| c.wall_local_ns)
         .min()
         .unwrap_or(0);
     let mut prev_mono_ns: Option<u64> = None;
@@ -144,23 +148,23 @@ pub fn import_hackrf_sweep_csv(
     for sweep in sweeps_raw {
         let sweep_wall_ns = sweep
             .iter()
-            .map(|c| c.wall_utc_ns)
+            .map(|c| c.wall_local_ns)
             .min()
             .unwrap_or(origin_wall_ns);
         let rel_ns = sweep_wall_ns.saturating_sub(origin_wall_ns).max(0) as u64;
 
-        if let Some(prev) = prev_mono_ns {
-            if rel_ns > prev {
-                let dt = rel_ns - prev;
-                if dt > config.stall_gap_threshold_ns {
-                    let gap = AcquisitionGap::try_new(
-                        MonotonicNs::new(prev),
-                        MonotonicNs::new(rel_ns),
-                        GapReason::StalledStream,
-                    )?;
-                    timeline.push_gap(gap);
-                    stats.stall_gaps_inserted += 1;
-                }
+        if let Some(prev) = prev_mono_ns
+            && rel_ns > prev
+        {
+            let dt = rel_ns - prev;
+            if dt > config.stall_gap_threshold_ns {
+                let gap = AcquisitionGap::try_new(
+                    MonotonicNs::new(prev),
+                    MonotonicNs::new(rel_ns),
+                    GapReason::StalledStream,
+                )?;
+                timeline.push_gap(gap);
+                stats.stall_gaps_inserted += 1;
             }
         }
 
@@ -179,7 +183,7 @@ pub fn import_hackrf_sweep_csv(
         let row = SweepRow::try_new(
             TimestampPair {
                 monotonic: MonotonicNs::new(rel_ns),
-                wall_utc: Some(WallTimeUtcNs::new(sweep_wall_ns)),
+                wall_utc: None,
                 provenance: TimestampProvenance::DeviceClock,
             },
             range,
@@ -215,7 +219,7 @@ fn parse_csv_line(line: &str) -> Option<CsvChunk> {
         return None;
     }
 
-    let wall_utc_ns = parse_hackrf_datetime_ns(date_str, time_str)?;
+    let wall_local_ns = parse_hackrf_datetime_ns(date_str, time_str)?;
 
     let mut bins = Vec::new();
     for tok in parts {
@@ -232,15 +236,15 @@ fn parse_csv_line(line: &str) -> Option<CsvChunk> {
     }
 
     Some(CsvChunk {
-        wall_utc_ns,
-        hz_low,
-        hz_high,
+        wall_local_ns,
+        hz_low: hz_low.checked_add(bin_width_hz)?,
+        hz_high: hz_high.checked_add(bin_width_hz)?,
         bin_width_hz,
         bins,
     })
 }
 
-/// Parse `YYYY-MM-DD` and `HH:MM:SS(.ffffff)` into UTC nanoseconds since Unix epoch.
+/// Parse `YYYY-MM-DD` and `HH:MM:SS(.ffffff)` into nanoseconds since 1970-01-01 local time.
 fn parse_hackrf_datetime_ns(date_str: &str, time_str: &str) -> Option<i64> {
     let mut d = date_str.split('-');
     let year = d.next()?.parse::<i64>().ok()?;
@@ -319,13 +323,16 @@ mod tests {
         assert_eq!(stats.stall_gaps_inserted, 1);
         assert_eq!(tl.entries().len(), 4); // sweep 1, sweep 2, stall gap, sweep 3
 
-        // Sweep 1 must have all 20 bins populated in sorted frequency order, with -40.0 at bin 12 (2412 MHz).
+        // Sweep 1 must have all 20 bins populated in sorted frequency order, with -40.0 at bin 12,
+        // which the vendor's FFT layout centers at 2413 MHz.
         match &tl.entries()[0] {
             TimelineEntry::Sweep(row) => {
                 assert_eq!(row.unit(), PowerUnit::UncalibratedDbfsRel);
                 assert_eq!(row.bins().len(), 20);
                 assert_eq!(row.quality().missing_bins, 0);
                 assert_eq!(row.bins()[12], BinSample::Value(-40.0));
+                assert_eq!(row.range().low().as_mhz_f64(), 2401.0);
+                assert!(row.timestamp().wall_utc.is_none());
                 assert_eq!(row.bins()[5], BinSample::Value(-80.0));
             }
             TimelineEntry::Gap(_) => panic!("expected sweep 1"),

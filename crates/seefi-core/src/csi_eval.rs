@@ -13,7 +13,9 @@
 use std::fmt::Write as _;
 
 use crate::csi::{AbstainReason, MotionVerdict};
-use crate::csi_detectors::{BaselineKind, FrozenBaseline, calibrate_and_freeze, score_session};
+use crate::csi_detectors::{
+    BaselineKind, FrozenBaseline, WindowVerdict, calibrate_and_freeze, score_session,
+};
 use crate::csi_frame::{CsiSession, CsiSessionLabel};
 use crate::error::CoreError;
 use crate::palette::tokens;
@@ -34,10 +36,14 @@ pub struct BaselineEvalReport {
     pub kind: BaselineKind,
     /// Frozen Day-1 decision threshold.
     pub frozen_threshold: f64,
-    /// Total qualified `H0` exposure in hours (excluding abstained windows).
+    /// Total qualified `H0` exposure in hours: time covered by scored windows, so abstained
+    /// time never dilutes the false-alarm rate.
     pub h0_qualified_hours: f64,
     /// Event-level false alarm count across qualified `H0` sessions.
     pub false_alarm_events: u64,
+    /// Fraction of qualified `H0` time covered by alarming windows. One alarm that never clears
+    /// is a single event, so the event rate alone would hide it.
+    pub h0_alarm_fraction: f64,
     /// Point estimate of false alarms per hour (`false_alarm_events / h0_qualified_hours`).
     pub far_per_hour: f64,
     /// Exact Garwood (1936) 95% Poisson confidence interval for FAR/hr.
@@ -46,6 +52,9 @@ pub struct BaselineEvalReport {
     pub radial_sessions: u64,
     /// Missed `H1` radial motion sessions.
     pub radial_misses: u64,
+    /// `H1` sessions already in alarm when motion started. They count as misses, because an
+    /// alarm that began before the motion did not detect it.
+    pub pre_onset_alarms: u64,
     /// Exact Clopper–Pearson 95% Binomial CI for radial FNR.
     pub radial_fnr_ci_95: ConfidenceInterval,
     /// Total `H1` Fresnel blind-spot stress sessions evaluated.
@@ -121,38 +130,88 @@ pub fn evaluate_cross_day_suite(
     let mut reports = Vec::with_capacity(BaselineKind::ALL.len());
     for kind in BaselineKind::ALL {
         let frozen = calibrate_and_freeze(kind, &day1_quiet)?;
-        reports.push(evaluate_one_baseline(&frozen, day2_sessions));
+        let mut acc = BaselineAccumulator::new(frozen);
+        for sess in day2_sessions {
+            acc.push(sess);
+        }
+        reports.push(acc.finish());
     }
     Ok(reports)
 }
 
-fn evaluate_one_baseline(
-    frozen: &FrozenBaseline,
-    test_sessions: &[CsiSession],
-) -> BaselineEvalReport {
-    let mut h0_qualified_ms: u64 = 0;
-    let mut false_alarm_events: u64 = 0;
-    let mut radial_sessions: u64 = 0;
-    let mut radial_misses: u64 = 0;
-    let mut blindspot_sessions: u64 = 0;
-    let mut blindspot_misses: u64 = 0;
-    let mut delays_ms: Vec<u64> = Vec::new();
-    let mut total_windows: u64 = 0;
-    let mut total_abstain: u64 = 0;
-    let mut abstain_packet_rate: u64 = 0;
-    let mut abstain_link_outage: u64 = 0;
-    let mut abstain_baseline_drift: u64 = 0;
-    let mut radial_scores: Vec<f64> = Vec::new();
-    let mut spillover_scores: Vec<f64> = Vec::new();
-    let mut spillover_fa: u64 = 0;
-    let mut session_rows = Vec::with_capacity(test_sessions.len());
+/// Milliseconds covered by at least one window that `keep` accepts.
+fn coverage_ms(verdicts: &[WindowVerdict], keep: impl Fn(&MotionVerdict) -> bool) -> u64 {
+    let mut covered_until = 0u64;
+    let mut total = 0u64;
+    for w in verdicts.iter().filter(|w| keep(&w.verdict)) {
+        total += w
+            .window_end_ms
+            .saturating_sub(w.window_start_ms.max(covered_until));
+        covered_until = covered_until.max(w.window_end_ms);
+    }
+    total
+}
 
-    for sess in test_sessions {
-        let verdicts = score_session(frozen, sess);
+/// Scores holdout sessions one at a time against a frozen detector, so a multi-hour holdout
+/// never has to fit in memory.
+#[derive(Debug, Clone)]
+pub struct BaselineAccumulator {
+    frozen: FrozenBaseline,
+    h0_qualified_ms: u64,
+    h0_alarm_ms: u64,
+    false_alarm_events: u64,
+    radial_sessions: u64,
+    radial_misses: u64,
+    pre_onset_alarms: u64,
+    blindspot_sessions: u64,
+    blindspot_misses: u64,
+    delays_ms: Vec<u64>,
+    total_windows: u64,
+    total_abstain: u64,
+    abstain_packet_rate: u64,
+    abstain_link_outage: u64,
+    abstain_baseline_drift: u64,
+    radial_scores: Vec<f64>,
+    spillover_scores: Vec<f64>,
+    spillover_fa: u64,
+    session_rows: Vec<SessionEvalRow>,
+}
+
+impl BaselineAccumulator {
+    /// Start an empty evaluation of `frozen`.
+    #[must_use]
+    pub fn new(frozen: FrozenBaseline) -> Self {
+        Self {
+            frozen,
+            h0_qualified_ms: 0,
+            h0_alarm_ms: 0,
+            false_alarm_events: 0,
+            radial_sessions: 0,
+            radial_misses: 0,
+            pre_onset_alarms: 0,
+            blindspot_sessions: 0,
+            blindspot_misses: 0,
+            delays_ms: Vec::new(),
+            total_windows: 0,
+            total_abstain: 0,
+            abstain_packet_rate: 0,
+            abstain_link_outage: 0,
+            abstain_baseline_drift: 0,
+            radial_scores: Vec::new(),
+            spillover_scores: Vec::new(),
+            spillover_fa: 0,
+            session_rows: Vec::new(),
+        }
+    }
+
+    /// Score one complete holdout session.
+    pub fn push(&mut self, sess: &CsiSession) {
+        let verdicts = score_session(&self.frozen, sess);
         let mut change_w = 0usize;
         let mut abstain_w = 0usize;
         let mut scores = Vec::new();
         let mut first_detect_ms: Option<u64> = None;
+        let mut alarm_spans_onset = false;
 
         // Event-level alarm counting (rising edge with hysteresis: a contiguous run of ChangeDetected
         // counts as 1 false-alarm event rather than inflating by frame stride).
@@ -160,19 +219,21 @@ fn evaluate_one_baseline(
         let mut session_events: u64 = 0;
 
         for wv in &verdicts {
-            total_windows += 1;
+            self.total_windows += 1;
             match wv.verdict {
                 MotionVerdict::ChangeDetected { score, .. } => {
                     change_w += 1;
                     scores.push(score);
-                    if !in_alarm {
+                    let after_onset = sess
+                        .motion_onset_ms
+                        .and_then(|onset| wv.window_end_ms.checked_sub(onset));
+                    if in_alarm {
+                        alarm_spans_onset |= after_onset.is_some();
+                    } else {
                         in_alarm = true;
                         session_events += 1;
-                    }
-                    if let Some(onset) = sess.motion_onset_ms {
-                        if wv.window_end_ms >= onset && first_detect_ms.is_none() {
-                            first_detect_ms = Some(wv.window_end_ms - onset);
-                        }
+                        // Only an alarm that starts after the motion counts as a detection.
+                        first_detect_ms = first_detect_ms.or(after_onset);
                     }
                 }
                 MotionVerdict::NoChangeDetected { score, .. } => {
@@ -182,11 +243,11 @@ fn evaluate_one_baseline(
                 MotionVerdict::Abstain(reason) => {
                     in_alarm = false;
                     abstain_w += 1;
-                    total_abstain += 1;
+                    self.total_abstain += 1;
                     match reason {
-                        AbstainReason::InsufficientPacketRate => abstain_packet_rate += 1,
-                        AbstainReason::LinkOutage => abstain_link_outage += 1,
-                        AbstainReason::BaselineDriftUnqualified => abstain_baseline_drift += 1,
+                        AbstainReason::InsufficientPacketRate => self.abstain_packet_rate += 1,
+                        AbstainReason::LinkOutage => self.abstain_link_outage += 1,
+                        AbstainReason::BaselineDriftUnqualified => self.abstain_baseline_drift += 1,
                         AbstainReason::GainInstability | AbstainReason::SpilloverUnqualified => {}
                     }
                 }
@@ -205,57 +266,51 @@ fn evaluate_one_baseline(
             Some(s[s.len() / 2])
         };
 
-        let sess_dur_ms = match (sess.frames.first(), sess.frames.last()) {
-            (Some(a), Some(b)) => {
-                b.timestamp
-                    .monotonic
-                    .as_ns()
-                    .saturating_sub(a.timestamp.monotonic.as_ns())
-                    / 1_000_000
-            }
-            _ => 0,
-        };
+        if alarm_spans_onset && first_detect_ms.is_none() {
+            self.pre_onset_alarms += 1;
+        }
 
         match sess.label {
             CsiSessionLabel::QuietEmpty
             | CsiSessionLabel::QuietStaticObject
             | CsiSessionLabel::NegativeControlAgcJump
             | CsiSessionLabel::NegativeControlFan => {
-                if abstain_w < verdicts.len() {
-                    h0_qualified_ms = h0_qualified_ms.saturating_add(sess_dur_ms);
-                    false_alarm_events = false_alarm_events.saturating_add(session_events);
-                }
+                self.h0_qualified_ms += coverage_ms(&verdicts, |v| !v.is_unavailable());
+                self.h0_alarm_ms += coverage_ms(&verdicts, |v| {
+                    matches!(v, MotionVerdict::ChangeDetected { .. })
+                });
+                self.false_alarm_events += session_events;
             }
             CsiSessionLabel::NegativeControlOutOfZoneSpillover => {
                 if let Some(m) = peak_score {
-                    spillover_scores.push(m);
+                    self.spillover_scores.push(m);
                 }
-                spillover_fa = spillover_fa.saturating_add(session_events);
+                self.spillover_fa = self.spillover_fa.saturating_add(session_events);
             }
             CsiSessionLabel::FixtureMotionRadial => {
-                radial_sessions += 1;
+                self.radial_sessions += 1;
                 if let Some(m) = peak_score {
-                    radial_scores.push(m);
+                    self.radial_scores.push(m);
                 }
                 if let Some(d) = first_detect_ms {
-                    delays_ms.push(d);
+                    self.delays_ms.push(d);
                 } else {
-                    radial_misses += 1;
+                    self.radial_misses += 1;
                 }
             }
             CsiSessionLabel::FixtureMotionTangentialBlindSpot => {
-                blindspot_sessions += 1;
+                self.blindspot_sessions += 1;
                 if let Some(d) = first_detect_ms {
-                    delays_ms.push(d);
+                    self.delays_ms.push(d);
                 } else {
-                    blindspot_misses += 1;
+                    self.blindspot_misses += 1;
                 }
             }
             CsiSessionLabel::NegativeControlPacketDrop
             | CsiSessionLabel::NegativeControlLayoutShift => {}
         }
 
-        session_rows.push(SessionEvalRow {
+        self.session_rows.push(SessionEvalRow {
             session_id: sess.session_id.clone(),
             label: sess.label,
             windows: verdicts.len(),
@@ -266,61 +321,70 @@ fn evaluate_one_baseline(
         });
     }
 
-    let h0_qualified_hours = (h0_qualified_ms as f64) / 3_600_000.0;
-    let far_per_hour = if h0_qualified_hours > 0.0 {
-        (false_alarm_events as f64) / h0_qualified_hours
-    } else {
-        0.0
-    };
-    let far_ci_95 = garwood_poisson_rate_ci95(false_alarm_events, h0_qualified_hours);
-    let radial_fnr_ci_95 = clopper_pearson_ci95(radial_misses, radial_sessions);
-
-    delays_ms.sort_unstable();
-    let delay_p50_ms = if delays_ms.is_empty() {
-        None
-    } else {
-        Some(delays_ms[delays_ms.len() / 2])
-    };
-    let delay_p95_ms = if delays_ms.is_empty() {
-        None
-    } else {
-        let idx = (((delays_ms.len() - 1) as f64) * 0.95).round() as usize;
-        Some(delays_ms[idx.min(delays_ms.len() - 1)])
-    };
-
-    let spillover_rejection_db = match (median_opt(&radial_scores), median_opt(&spillover_scores)) {
-        (Some(r), Some(s)) if r > 0.0 && s > 1e-12 => Some(10.0 * (r / s).log10()),
-        (Some(r), Some(s)) if r > 0.0 && s <= 1e-12 => Some(30.0), // zero spillover accumulation (>= 30 dB floor)
-        _ => None,
-    };
-    let spillover_gate_passed =
-        spillover_fa == 0 && spillover_rejection_db.is_some_and(|db| db >= 6.0);
-
-    BaselineEvalReport {
-        kind: frozen.kind,
-        frozen_threshold: frozen.threshold,
-        h0_qualified_hours,
-        false_alarm_events,
-        far_per_hour,
-        far_ci_95,
-        radial_sessions,
-        radial_misses,
-        radial_fnr_ci_95,
-        blindspot_sessions,
-        blindspot_misses,
-        delay_p50_ms,
-        delay_p95_ms,
-        abstention_rate: if total_windows > 0 {
-            (total_abstain as f64) / (total_windows as f64)
+    /// Compute the final report.
+    #[must_use]
+    pub fn finish(mut self) -> BaselineEvalReport {
+        let h0_qualified_hours = (self.h0_qualified_ms as f64) / 3_600_000.0;
+        let far_per_hour = if h0_qualified_hours > 0.0 {
+            (self.false_alarm_events as f64) / h0_qualified_hours
         } else {
             0.0
-        },
-        abstain_packet_rate,
-        abstain_link_outage,
-        abstain_baseline_drift,
-        spillover_rejection_db,
-        spillover_gate_passed,
-        session_rows,
+        };
+        let far_ci_95 = garwood_poisson_rate_ci95(self.false_alarm_events, h0_qualified_hours);
+        let radial_fnr_ci_95 = clopper_pearson_ci95(self.radial_misses, self.radial_sessions);
+
+        self.delays_ms.sort_unstable();
+        let delay_p50_ms = if self.delays_ms.is_empty() {
+            None
+        } else {
+            Some(self.delays_ms[self.delays_ms.len() / 2])
+        };
+        let delay_p95_ms = if self.delays_ms.is_empty() {
+            None
+        } else {
+            let idx = (((self.delays_ms.len() - 1) as f64) * 0.95).round() as usize;
+            Some(self.delays_ms[idx.min(self.delays_ms.len() - 1)])
+        };
+
+        let spillover_rejection_db = match (
+            median_opt(&self.radial_scores),
+            median_opt(&self.spillover_scores),
+        ) {
+            (Some(r), Some(s)) if r > 0.0 && s > 1e-12 => Some(10.0 * (r / s).log10()),
+            (Some(r), Some(s)) if r > 0.0 && s <= 1e-12 => Some(30.0), // zero spillover accumulation (>= 30 dB floor)
+            _ => None,
+        };
+        let spillover_gate_passed =
+            self.spillover_fa == 0 && spillover_rejection_db.is_some_and(|db| db >= 6.0);
+
+        BaselineEvalReport {
+            kind: self.frozen.kind,
+            frozen_threshold: self.frozen.threshold,
+            h0_qualified_hours,
+            false_alarm_events: self.false_alarm_events,
+            h0_alarm_fraction: self.h0_alarm_ms as f64 / self.h0_qualified_ms.max(1) as f64,
+            far_per_hour,
+            far_ci_95,
+            radial_sessions: self.radial_sessions,
+            radial_misses: self.radial_misses,
+            pre_onset_alarms: self.pre_onset_alarms,
+            radial_fnr_ci_95,
+            blindspot_sessions: self.blindspot_sessions,
+            blindspot_misses: self.blindspot_misses,
+            delay_p50_ms,
+            delay_p95_ms,
+            abstention_rate: if self.total_windows > 0 {
+                (self.total_abstain as f64) / (self.total_windows as f64)
+            } else {
+                0.0
+            },
+            abstain_packet_rate: self.abstain_packet_rate,
+            abstain_link_outage: self.abstain_link_outage,
+            abstain_baseline_drift: self.abstain_baseline_drift,
+            spillover_rejection_db,
+            spillover_gate_passed,
+            session_rows: self.session_rows,
+        }
     }
 }
 

@@ -49,6 +49,12 @@ impl BaselineKind {
         Self::WiDetectAcf,
         Self::PageCusum,
     ];
+
+    /// Detector with this identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
 }
 
 /// Day-1 calibrated and permanently frozen baseline parameters (never retuned on Day 2+).
@@ -81,6 +87,8 @@ pub struct FrozenBaseline {
 /// One scored window verdict along a session timeline.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowVerdict {
+    /// Start timestamp of this window in monotonic milliseconds.
+    pub window_start_ms: u64,
     /// End timestamp of this window in monotonic milliseconds.
     pub window_end_ms: u64,
     /// Tri-state detector decision (`ChangeDetected`, `NoChangeDetected`, or `Abstain`).
@@ -142,19 +150,27 @@ pub fn calibrate_and_freeze(
     // Stratified guard-excluded NBVI selection: skip edge guard carriers (first 4 and last 4),
     // divide the active band into up to 12 strata, and select the lowest-CV (sigma_k / mu_k)
     // subcarrier in each stratum so the 12 carriers span the full 20 MHz dispersion.
+    // Real ESP32 frames also carry DC and guard nulls in the middle of the buffer. Those hold no
+    // signal, so only carriers above 5% of the median quiet amplitude are candidates.
     let guard = if k_total >= 24 { 4 } else { 0 };
-    let active_start = guard;
-    let active_len = k_total.saturating_sub(2 * guard);
-    let k_sel = 12usize.min(active_len).max(1);
+    let null_floor = 0.05 * median_f64(&quiet_mean);
+    let active: Vec<usize> = (guard..k_total - guard)
+        .filter(|&k| quiet_mean[k] > null_floor)
+        .collect();
+    if active.is_empty() {
+        return Err(CoreError::Format(
+            "Day-1 quiet frames contain no active subcarriers".to_owned(),
+        ));
+    }
+    let active_len = active.len();
+    let k_sel = 12usize.min(active_len);
     let mut selected_subcarriers = Vec::with_capacity(k_sel);
     for s_idx in 0..k_sel {
-        let lo = active_start + (s_idx * active_len) / k_sel;
-        let hi = (active_start + ((s_idx + 1) * active_len) / k_sel)
-            .max(lo + 1)
-            .min(k_total - guard);
-        let mut best_k = lo;
+        let lo = (s_idx * active_len) / k_sel;
+        let hi = ((s_idx + 1) * active_len) / k_sel;
+        let mut best_k = active[lo];
         let mut best_cv = f64::INFINITY;
-        for k in lo..hi {
+        for &k in &active[lo..hi] {
             let cv = quiet_std[k] / quiet_mean[k].max(1e-6);
             if cv < best_cv {
                 best_cv = cv;
@@ -262,6 +278,7 @@ pub fn score_session(cfg: &FrozenBaseline, session: &CsiSession) -> Vec<WindowVe
             .last()
             .map_or(0, |f| f.timestamp.monotonic.as_ns() / 1_000_000);
         verdicts.push(WindowVerdict {
+            window_start_ms: 0,
             window_end_ms: t_ms,
             verdict: MotionVerdict::Abstain(AbstainReason::InsufficientPacketRate),
         });
@@ -272,12 +289,14 @@ pub fn score_session(cfg: &FrozenBaseline, session: &CsiSession) -> Vec<WindowVe
     let mut idx = cfg.window_frames;
     while idx <= session.frames.len() {
         let win = &session.frames[idx - cfg.window_frames..idx];
+        let start_ms = win[0].timestamp.monotonic.as_ns() / 1_000_000;
         let end_ms = win[win.len() - 1].timestamp.monotonic.as_ns() / 1_000_000;
 
         // Gate 1: Nyquist packet rate & max inter-frame gap check.
         if let Some(reason) = check_cadence_guard(win, cfg.min_packet_rate_hz, cfg.max_gap_ms) {
             cusum_state = 0.0;
             verdicts.push(WindowVerdict {
+                window_start_ms: start_ms,
                 window_end_ms: end_ms,
                 verdict: MotionVerdict::Abstain(reason),
             });
@@ -295,6 +314,7 @@ pub fn score_session(cfg: &FrozenBaseline, session: &CsiSession) -> Vec<WindowVe
         if drift > cfg.max_static_profile_drift && dyn_std < 0.025 {
             cusum_state = 0.0;
             verdicts.push(WindowVerdict {
+                window_start_ms: start_ms,
                 window_end_ms: end_ms,
                 verdict: MotionVerdict::Abstain(AbstainReason::BaselineDriftUnqualified),
             });
@@ -315,6 +335,7 @@ pub fn score_session(cfg: &FrozenBaseline, session: &CsiSession) -> Vec<WindowVe
             }
         };
         verdicts.push(WindowVerdict {
+            window_start_ms: start_ms,
             window_end_ms: end_ms,
             verdict,
         });

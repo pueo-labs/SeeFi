@@ -8,11 +8,17 @@
 
 use std::io::BufRead;
 
+use std::collections::VecDeque;
+
 use crate::error::CoreError;
 use crate::provenance::SourceKind;
 use crate::rti::{
     RtiNode, RtiReconstruction, RtiRoomGeometry, RtiSolver, canonical_rti_scatterers,
 };
+
+/// Below this fraction of links online, the mesh covers too little of the room to report on it
+/// (Monograph #11, Table 6, Stage 4).
+pub const MIN_ONLINE_LINK_FRACTION: f64 = 0.70;
 
 /// One link RSSI measurement emitted by a TDMA RTI mesh node.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,13 +51,20 @@ pub struct RtiMeshTracker {
     pub cal_samples_target: usize,
     /// Link staleness timeout in milliseconds (stale links become `None`, never `0.0`).
     pub stale_timeout_ms: u64,
+    /// Trailing window averaged per link. Longer windows cut noise but blur a moving target.
+    pub average_ms: u64,
     cal_buffers: Vec<Vec<f32>>,
     baseline_dbm: Vec<Option<f32>>,
-    latest_rssi_dbm: Vec<Option<f32>>,
+    /// Single-report noise measured during calibration.
+    noise_std_db: Vec<f32>,
+    /// Error that averaging cannot be trusted to remove.
+    noise_floor_db: Vec<f32>,
+    /// Reports from the last `average_ms`, oldest first.
+    recent: Vec<VecDeque<(u64, f32)>>,
     last_seen_ms: Vec<u64>,
     latest_ts_ms: u64,
     packets_applied: usize,
-    unknown_link_packets: usize,
+    pub(crate) unknown_link_packets: usize,
 }
 
 /// Summary receipt returned by streaming `ingest_rti_mesh_stream`.
@@ -84,9 +97,12 @@ impl RtiMeshTracker {
             solver,
             cal_samples_target: cal_samples_target.max(1),
             stale_timeout_ms: stale_timeout_ms.max(250),
+            average_ms: 1_000,
             cal_buffers: vec![Vec::new(); m],
             baseline_dbm: vec![None; m],
-            latest_rssi_dbm: vec![None; m],
+            noise_std_db: vec![0.0; m],
+            noise_floor_db: vec![RSSI_STEP_STD_DB; m],
+            recent: vec![VecDeque::new(); m],
             last_seen_ms: vec![0; m],
             latest_ts_ms: 0,
             packets_applied: 0,
@@ -109,7 +125,7 @@ impl RtiMeshTracker {
         };
 
         // Ignore out-of-order delayed packets that would rewind link state
-        if self.latest_rssi_dbm[li].is_some() && pkt.ts_ms < self.last_seen_ms[li] {
+        if !self.recent[li].is_empty() && pkt.ts_ms < self.last_seen_ms[li] {
             return None;
         }
 
@@ -118,13 +134,26 @@ impl RtiMeshTracker {
             self.latest_ts_ms = pkt.ts_ms;
         }
         self.last_seen_ms[li] = pkt.ts_ms;
-        self.latest_rssi_dbm[li] = Some(pkt.rssi_dbm);
+        let recent = &mut self.recent[li];
+        recent.push_back((pkt.ts_ms, pkt.rssi_dbm));
+        while recent
+            .front()
+            .is_some_and(|&(t, _)| t + self.average_ms < pkt.ts_ms)
+        {
+            recent.pop_front();
+        }
 
         if self.baseline_dbm[li].is_none() {
             let buf = &mut self.cal_buffers[li];
             buf.push(pkt.rssi_dbm);
             if buf.len() >= self.cal_samples_target {
                 self.baseline_dbm[li] = Some(trimmed_median(buf));
+                self.noise_floor_db[li] = if buf.iter().all(|v| v.fract() == 0.0) {
+                    RSSI_STEP_STD_DB
+                } else {
+                    MIN_NOISE_DB
+                };
+                self.noise_std_db[li] = sample_std(buf);
             }
         } else if let Some(base) = self.baseline_dbm[li] {
             // Very slow drift tracking strictly on calm unperturbed links (|delta| < 0.75 dB)
@@ -153,7 +182,8 @@ impl RtiMeshTracker {
     ///
     /// Any link lacking a baseline or older than `stale_timeout_ms` relative to `latest_ts_ms`
     /// is passed as `None` (never zero-filled!), inflating posterior uncertainty instead of
-    /// erasing targets.
+    /// erasing targets. Each link is averaged over `average_ms`, and the noise measured during
+    /// calibration sets the link weights, the detection threshold and the uncertainty rings.
     pub fn reconstruct_now(
         &self,
         source: SourceKind,
@@ -163,8 +193,17 @@ impl RtiMeshTracker {
         }
         let m = self.solver.links.len();
         let mut observed: Vec<Option<f32>> = vec![None; m];
+        // A few quiet samples can look noiseless by luck, so no link beats the typical one.
+        let mut typical: Vec<f32> = (0..m)
+            .filter(|&li| self.baseline_dbm[li].is_some())
+            .map(|li| self.noise_std_db[li])
+            .collect();
+        typical.sort_by(f32::total_cmp);
+        let typical = typical[typical.len() / 2];
+        let mut noise = vec![0.0; m];
         for (li, slot) in observed.iter_mut().enumerate().take(m) {
-            let (Some(base), Some(curr)) = (self.baseline_dbm[li], self.latest_rssi_dbm[li]) else {
+            let recent = &self.recent[li];
+            let (Some(base), false) = (self.baseline_dbm[li], recent.is_empty()) else {
                 continue;
             };
             let age = self.latest_ts_ms.saturating_sub(self.last_seen_ms[li]);
@@ -172,9 +211,14 @@ impl RtiMeshTracker {
                 continue;
             }
             // Positive attenuation delta = received power dropped relative to empty-room baseline
-            *slot = Some(base - curr);
+            let n = recent.len() as f32;
+            *slot = Some(base - recent.iter().map(|&(_, v)| v).sum::<f32>() / n);
+            noise[li] =
+                (self.noise_std_db[li].max(typical) / n.sqrt()).max(self.noise_floor_db[li]);
         }
-        let recon = self.solver.reconstruct_masked(source, &observed)?;
+        let recon = self
+            .solver
+            .reconstruct_with_noise(source, &observed, &noise)?;
         Ok(Some(recon))
     }
 }
@@ -536,6 +580,20 @@ pub fn generate_mock_rti_mesh_lines(drop_fraction: f32) -> Result<Vec<String>, C
     }
 
     Ok(lines)
+}
+
+/// Standard deviation of rounding to whole dB, as ESP32 radios report: `1 / sqrt(12)`.
+const RSSI_STEP_STD_DB: f32 = 0.288_675_13;
+/// Noise floor for reports with finer resolution.
+const MIN_NOISE_DB: f32 = 0.05;
+
+fn sample_std(values: &[f32]) -> f32 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let n = values.len() as f32;
+    let mean = values.iter().sum::<f32>() / n;
+    (values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / (n - 1.0)).sqrt()
 }
 
 fn trimmed_median(values: &[f32]) -> f32 {

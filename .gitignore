@@ -23,5 +23,7 @@ Thumbs.db
 *.pcapng
 *.cap
 *.sigmf-data
+*.seefi-csi
+*.seefi-csi.partial
 local-captures/
 scratch/
