@@ -50,6 +50,7 @@ seefi walkaround-localize survey.csv --out map.png  # Walk-around RSSI AP locali
 seefi-ui                                       # Keys 1-7 or dock | Drag / [T] orbit | [C]/[F] Mode 7 | ? help
 seefi-ui --mode radar                          # Launch directly into Mode 7 Passive Bistatic Wi-Fi Radar
 seefi-ui --live-rti <MESH_LOG.csv>             # Stream recorded/piped ESP32 through-wall RTI telemetry
+seefi import-sigmf rec.sigmf-meta --stem rec   # Open a SigMF recording (also: import-rtl-power scan.csv)
 
 # Run all built-in offline physics, radar, tracker & ingestor verification suites:
 seefi doctor && seefi verify && seefi rti-verify && seefi localize-verify
@@ -74,10 +75,11 @@ These are other people's recordings and qualify no hardware. Methods, limits and
 
 - [Legal, Regulatory, Safety & Responsible Use Notice](docs/legal-and-responsible-use.md) — warranty disclaimer, FCC/ETSI/ISED RF compliance, consent & privacy boundaries, and SDR front-end hardware input-power safety.
 - [Hardware & Live Sensing Guide (Zero Python)](docs/hardware-mesh-guide.md) — `$0` laptop Wi-Fi scanning & walk-around localization, copy-pasteable pure-C ESP-NOW firmware for an 8–12 node through-wall ESP32 RTI mesh (`seefi live-rti`), ESP32-S3/C5 CSI bench (`seefi live-csi`), and HackRF Pro / KrakenSDR notes.
+- [Opening recordings from other tools](docs/opening-recordings.md) — RTL-SDR `rtl_power` scans, SigMF recordings and `hackrf_sweep` files.
 - [Field evidence](docs/field-evidence.md) — SeeFi's solver and motion detectors tested on published recordings of real people.
-- [3D spatial & EM physics verification](docs/spatial-3d-verification.md) — mathematical derivations, 6-gate holography, 6-gate passive radar, 5-gate Kalman/Student-$t$/Hungarian/RF-SLAM tracker, 5-element KrakenSDR UCA MUSIC + DF triangulation + hyperbolic TDOA, and pure-CPU 3D redraw benchmarks (`20–46 ms` @ `1280×760`).
+- [3D spatial & EM physics verification](docs/spatial-3d-verification.md) — mathematical derivations, 6-gate holography, 6-gate passive radar, 5-gate Kalman/Student-$t$/Hungarian/RF-SLAM tracker, 5-element KrakenSDR UCA MUSIC + DF triangulation + hyperbolic TDOA, and pure-CPU 3D redraw benchmarks.
 - [2D visual verification, Gate G1 stills & desktop benchmarks](docs/visual-verification.md) — `1440×860` studio-metrology hero, paused hop/burst/gap, zoomed help overlay, `800×600`, high-contrast monochrome, matched textual summary, and `seefi-ui` `p99` redraw latency.
-- [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, completed Waves 0–30 (`v0.5.0`), and physical hardware qualification track.
+- [Engineering roadmap & wave schedule](docs/roadmap.md) — locked ADRs, completed Waves 0–32 (`v0.6.0`), and physical hardware qualification track.
 - [HackRF Pro receive-only bench qualification runbook](docs/bench-hackrf-qualification.md) — receive-only `hackrf_sweep` adapter, recorded Windows x64 `HackRF Pro r1.2` (`fw 2026.01.3`) smoke test (`120 sweeps/s` @ 2.4 GHz, `12 GHz/s` @ 5 GHz, `0` drops/gaps), and open calibrated-CW Gate G3 checklist.
 - [Track 2 offline CSI verification & Gate G4 baselines](docs/csi-offline-verification.md) — 4 frozen zero-dep non-ML baselines (`b1-espectre-mvs`, `b2-rmt-eigen`, `b3-widetect-acf`, `b4-cusum-glrt`), cross-day Garwood/Clopper–Pearson evaluation, spillover gate, and abstention verification on synthetic physics fixtures.
 - [Consented lab ESP32-S3 / ESP32-C5 CSI bench runbook](docs/bench-csi-qualification.md) — MAC-scrubbing USB-UART streaming ingestor, calibrated vertical-cylinder fixture, multi-day holdout & spillover gate protocol (physical hardware bench run pending owned equipment).
@@ -90,4 +92,4 @@ These are other people's recordings and qualify no hardware. Methods, limits and
 
 Pure-Rust, minimal-dependency architecture: **`0` external crates** in `seefi-core` + `seefi-cli`, and only **`winit` + `softbuffer`** in `seefi-ui` (`#![forbid(unsafe_code)]`, zero GPU crates, zero Python anywhere in the repo or CI — enforced automatically by `seefi repo-check`). No account, telemetry, background capture, sharing, or Electron.
 
-**Status:** `v0.5.0`, Waves 0–30. CI checks Linux, macOS and Windows. A HackRF Pro r1.2 smoke test has been run on Windows. No calibrated bench has: HackRF frequency accuracy, ESP32 motion detection, the ESP32 mesh and coherent arrays all remain unqualified. The tools to record and judge those bench runs are included (`csi-freeze`, `csi-qualify`, `hackrf-cw`, `rti-soak`, `rti-accuracy`, `array-phase`).
+**Status:** `v0.6.0`, Waves 0–32. CI checks Linux, macOS and Windows. A HackRF Pro r1.2 smoke test has been run on Windows. No calibrated bench has: HackRF frequency accuracy, ESP32 motion detection, the ESP32 mesh and coherent arrays all remain unqualified. The tools to record and judge those bench runs are included (`csi-freeze`, `csi-qualify`, `hackrf-cw`, `rti-soak`, `rti-accuracy`, `array-phase`).

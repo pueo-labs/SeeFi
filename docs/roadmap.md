@@ -1,6 +1,6 @@
 # Engineering Roadmap & Wave Schedule
 
-> **Current status (`v0.5.0`, Waves 0–30 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core` and `seefi-cli`. The solver and motion detectors have now been tested on [published measurements of real people](field-evidence.md): finding people works, and motion detection does not work well enough yet. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
+> **Current status (`v0.6.0`, Waves 0–32 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core` and `seefi-cli`. The solver and motion detectors have now been tested on [published measurements of real people](field-evidence.md): finding people works, and motion detection does not work well enough yet. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
 
 See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating any live RF hardware.
 
@@ -32,7 +32,8 @@ flowchart LR
     W21 --> W22["Wave 22: README stills, Windows installer,\nmodal help, argument guards"]
     W22 --> W23["Waves 23-28: bench tools\nfor every hardware gate"]
     W23 --> W29["Waves 29-30: v0.5.0\ntested on real recordings"]
-    W29 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
+    W29 --> W31["Waves 31-32: v0.6.0\nfaster 3D, RTL-SDR and SigMF"]
+    W31 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
 ```
 
 ---
@@ -115,6 +116,10 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - **Wave 29:** `field-rti` and `field-csi` run SeeFi on published recordings of real people. Results are in [field-evidence.md](field-evidence.md).
 - **Wave 30:** RTI measures each link's noise, averages one second of reports, and sets its threshold from that noise. False hotspots in a real empty room fell from 89 of 100 images to 0. The cost is that single, unaveraged readings now locate fewer people (75% instead of 100%), so averaging matters. The "90%" ring claim was removed because the ring did not hold for several people.
 
+### Waves 31–32 — Faster 3D and other tools' recordings (`v0.6.0`, `Done`)
+- **Wave 31 ([issue `#13`](https://github.com/pueo-labs/SeeFi/issues/13)):** 3D drawing now uses up to 8 threads. Images are identical to before, whatever the thread count. Frames took between a third and two thirds of their earlier time in back-to-back runs. The 60 frames-per-second target still needs a measurement on an idle machine.
+- **Wave 32 ([issue `#11`](https://github.com/pueo-labs/SeeFi/issues/11)):** `import-rtl-power` and `import-sigmf` open recordings from other tools ([guide](opening-recordings.md)). Frequency labels show more decimals on narrow spans.
+
 ---
 
 ## 5. What would make SeeFi ten times better
@@ -127,9 +132,9 @@ SeeFi shows radio that people cannot see, and says plainly how far the picture c
 | **2** | **Uncertainty that holds on real data** | The ring fails when several people are present. |
 | **3** | **Say what a setup can see before anyone buys it** | Placement matters more than the algorithm, and people choose it blind. |
 | **4** | **Run in a browser with nothing to install** | The core has no dependencies, so most people could try it in seconds. |
-| **5** | **Open the recordings people already have** | RTL-SDR sweeps and SigMF files are far more common than HackRF ones. |
+| **5** | **Open the recordings people already have** | Done in Wave 32 for `rtl_power` and SigMF. |
 | **6** | **Bluetooth Channel Sounding ranging** | New phones and boards measure distance directly, and open recordings exist. |
-| **7** | **Smooth 3D on ordinary laptops** | 3D modes draw at 20–60 ms per frame on one core. |
+| **7** | **Smooth 3D on ordinary laptops** | Much faster since Wave 31. Not yet confirmed at 60 frames per second on an idle machine. |
 
 Each theme has an issue with acceptance criteria in the [issue tracker](https://github.com/pueo-labs/SeeFi/issues).
 

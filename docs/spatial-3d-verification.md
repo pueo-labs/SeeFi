@@ -150,6 +150,8 @@ Implements [Foundations #15](foundations/15-multi-sensor-rf-fusion-kalman-tracki
 
 Measured via `seefi-ui --bench` (`--release`, Windows x64, 100% pure single-threaded CPU `softbuffer`, zero GPU shaders):
 
+> These numbers predate `v0.6.0`, which draws with up to 8 threads. In six alternating runs on a busy Ryzen 9 5950X, median frame time fell to 34% of the old value for terrain, 42% for RTI and 63–65% for the other modes. The table will be measured again on an idle machine ([issue `#13`](https://github.com/pueo-labs/SeeFi/issues/13)).
+
 | Mode | Still Artifact | Interactive `1280 × 760` (`p50` / `p99`) | Hardware Needed for Live Mode |
 |---|---|---:|---|
 | 3D Terrain | [assets/terrain-3d.png](assets/terrain-3d.png) | `45.7 ms` / `50.1 ms` (`22 FPS`) | `$0` laptop Wi-Fi (`--live-wifi`), 1 SDR (`hackrf_sweep`), or replay |

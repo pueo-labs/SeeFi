@@ -245,7 +245,7 @@ fn parse_csv_line(line: &str) -> Option<CsvChunk> {
 }
 
 /// Parse `YYYY-MM-DD` and `HH:MM:SS(.ffffff)` into nanoseconds since 1970-01-01 local time.
-fn parse_hackrf_datetime_ns(date_str: &str, time_str: &str) -> Option<i64> {
+pub(crate) fn parse_hackrf_datetime_ns(date_str: &str, time_str: &str) -> Option<i64> {
     let mut d = date_str.split('-');
     let year = d.next()?.parse::<i64>().ok()?;
     let month = d.next()?.parse::<u32>().ok()?;

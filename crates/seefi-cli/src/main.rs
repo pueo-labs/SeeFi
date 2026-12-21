@@ -40,6 +40,7 @@ use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
 use seefi_core::rti_ingest::{
     MIN_ONLINE_LINK_FRACTION, generate_mock_rti_mesh_lines, ingest_rti_mesh_stream,
 };
+use seefi_core::rtl_power::import_rtl_power_csv;
 use seefi_core::scene_fresnel::{Fresnel3DConfig, render_canonical_fresnel_3d};
 use seefi_core::scene_holography::{Holography3DConfig, render_canonical_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_canonical_emitters_3d};
@@ -47,6 +48,7 @@ use seefi_core::scene_radar::{Radar3DConfig, render_canonical_radar_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_canonical_rti_3d, render_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
+use seefi_core::sigmf::{SigmfConfig, import_sigmf};
 use seefi_core::spectrum::{
     AcquisitionGap, AppendOutcome, BinSample, GapReason, SpectrumTimeline, SweepRow, TimelineEntry,
 };
@@ -85,6 +87,16 @@ fn print_help() {
     println!("  import-hackrf <CSV> --out-dir <DIR> --stem <NAME>");
     println!(
         "                                          Import vendor hackrf_sweep CSV into paired replay"
+    );
+    println!("  import-rtl-power <CSV> --out-dir <DIR> --stem <NAME>");
+    println!(
+        "                                          Import an RTL-SDR rtl_power scan into paired replay"
+    );
+    println!(
+        "  import-sigmf <FILE.sigmf-meta> --out-dir <DIR> --stem <NAME> [--fft N] [--sweeps N]"
+    );
+    println!(
+        "                                          Turn a SigMF recording into power sweeps (raw samples are not kept)"
     );
     println!(
         "  summarize <META_JSON>                   Verify SHA-256 and print Swiss-grid summary"
@@ -453,6 +465,75 @@ fn cmd_import_hackrf(args: &[String]) -> Result<(), String> {
         paths.meta_path.display(),
         paths.data_sha256
     );
+    Ok(())
+}
+
+/// The input path, output folder and output name shared by the recording importers.
+fn import_args<'a>(
+    args: &'a [String],
+    stem: &'a str,
+) -> Result<(PathBuf, PathBuf, &'a str), String> {
+    let input = args.first().ok_or("missing input path")?;
+    let out = parse_flag_value(&args[1..], "--out-dir").unwrap_or(".");
+    let stem = parse_flag_value(&args[1..], "--stem").unwrap_or(stem);
+    Ok((PathBuf::from(input), PathBuf::from(out), stem))
+}
+
+fn cmd_import_rtl_power(args: &[String]) -> Result<(), String> {
+    let (csv, out_dir, stem) = import_args(args, "rtl_power_import")?;
+    let text =
+        fs::read_to_string(&csv).map_err(|e| format!("failed to read {}: {e}", csv.display()))?;
+    let (tl, s) = import_rtl_power_csv(&text).map_err(|e| e.to_string())?;
+    let paths = write_paired_replay(&out_dir, stem, &tl).map_err(|e| e.to_string())?;
+    println!(
+        "imported {} sweeps ({} rows, {} skipped, {} gaps) -> {} (sha256={})",
+        s.sweeps,
+        s.rows,
+        s.skipped_lines,
+        s.gaps,
+        paths.meta_path.display(),
+        paths.data_sha256
+    );
+    println!("levels are relative: rtl_power prints 'dBm' without a calibration");
+    Ok(())
+}
+
+fn cmd_import_sigmf(args: &[String]) -> Result<(), String> {
+    let (meta, out_dir, stem) = import_args(args, "sigmf_import")?;
+    let mut config = SigmfConfig::default();
+    for (flag, slot) in [("--fft", &mut config.fft), ("--sweeps", &mut config.sweeps)] {
+        if let Some(v) = parse_flag_value(&args[1..], flag) {
+            *slot = v
+                .parse()
+                .map_err(|_| format!("{flag} needs a whole number"))?;
+        }
+    }
+    if meta.extension().is_none_or(|e| e != "sigmf-meta") {
+        return Err("expected a .sigmf-meta file with its .sigmf-data file beside it".to_owned());
+    }
+    let data = meta.with_extension("sigmf-data");
+    let read_err = |p: &Path, e: std::io::Error| format!("failed to read {}: {e}", p.display());
+    let text = fs::read_to_string(&meta).map_err(|e| read_err(&meta, e))?;
+    let file = fs::File::open(&data).map_err(|e| read_err(&data, e))?;
+    let len = file.metadata().map_err(|e| read_err(&data, e))?.len();
+    let (tl, s) = import_sigmf(&text, std::io::BufReader::new(file), len, config)
+        .map_err(|e| e.to_string())?;
+    let paths = write_paired_replay(&out_dir, stem, &tl).map_err(|e| e.to_string())?;
+    println!(
+        "imported {} sweeps ({} samples, {} unused, {} gaps) -> {} (sha256={})",
+        s.sweeps,
+        s.samples,
+        s.unused_samples,
+        s.gaps,
+        paths.meta_path.display(),
+        paths.data_sha256
+    );
+    if s.full_scale_samples > 0 {
+        println!(
+            "warning: {} samples are at full scale, so the receiver may have been overloaded",
+            s.full_scale_samples
+        );
+    }
     Ok(())
 }
 
@@ -1952,6 +2033,20 @@ fn main() -> ExitCode {
             }
         },
         Some("import-hackrf") => match cmd_import_hackrf(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("import-rtl-power") => match cmd_import_rtl_power(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("import-sigmf") => match cmd_import_sigmf(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");

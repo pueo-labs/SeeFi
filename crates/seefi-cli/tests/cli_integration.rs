@@ -109,6 +109,37 @@ fn cli_end_to_end_fixture_summarize_preview_render_and_import() {
     assert!(imp.status.success());
     assert!(tmp.join("hrf.seefi-meta.json").is_file());
 
+    // Recordings from other tools
+    let rtl = tmp.join("scan.csv");
+    fs::write(
+        &rtl,
+        "2026-12-21, 10:00:00, 100000000, 100004000, 1000.00, 9, -1, -2, -3, -4, -4\n",
+    )
+    .unwrap();
+    let sig = tmp.join("rec.sigmf-meta");
+    fs::write(
+        &sig,
+        r#"{"global":{"core:datatype":"cu8","core:sample_rate":1000000},"captures":[{"core:sample_start":0,"core:frequency":100000000}]}"#,
+    )
+    .unwrap();
+    fs::write(tmp.join("rec.sigmf-data"), vec![127u8; 8192]).unwrap();
+    for (cmd, input) in [("import-rtl-power", &rtl), ("import-sigmf", &sig)] {
+        let out = seefi_cmd()
+            .arg(cmd)
+            .arg(input)
+            .arg("--out-dir")
+            .arg(&tmp)
+            .args(["--stem", cmd])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(tmp.join(format!("{cmd}.seefi-meta.json")).is_file());
+    }
+
     // 6. Animated capture
     let anim = tmp.join("capture.png");
     let cap = seefi_cmd()

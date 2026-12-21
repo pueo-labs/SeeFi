@@ -135,16 +135,16 @@ impl Mul for Complex32 {
 
 /// Double-precision complex internal accumulator for FFT & exact phase calculations.
 #[derive(Debug, Clone, Copy)]
-struct Complex64 {
-    re: f64,
-    im: f64,
+pub(crate) struct Complex64 {
+    pub(crate) re: f64,
+    pub(crate) im: f64,
 }
 
 impl Complex64 {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
+    pub(crate) const ZERO: Self = Self { re: 0.0, im: 0.0 };
 
     #[inline]
-    const fn new(re: f64, im: f64) -> Self {
+    pub(crate) const fn new(re: f64, im: f64) -> Self {
         Self { re, im }
     }
 
@@ -640,7 +640,7 @@ pub fn fft2d_inplace(
     Ok(())
 }
 
-fn fft1d_f64_inplace(buf: &mut [Complex64], inverse: bool) {
+pub(crate) fn fft1d_f64_inplace(buf: &mut [Complex64], inverse: bool) {
     let n = buf.len();
     if n <= 1 {
         return;
