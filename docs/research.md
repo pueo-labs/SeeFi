@@ -2,7 +2,7 @@
 
 [How Wi-Fi sensing works](how-wifi-sensing-works.md): what the radio measures, what lab demos showed, and what not to infer. [Engineering roadmap](roadmap.md): locked architectural decisions and gated milestones across Issues `#1`–`#3`.
 
-Design-stage research plan now backing the shipped **`v0.3.0+` pure-Rust workstation** (`seefi`, `seefi-ui`, 6-mode 2D+3D physics engine, zero-hardware OS Wi-Fi scan, live software adapters, and Windows `HackRF Pro r1.2` receive-only smoke capture). Formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open. SeeFi is the working app/repository name (`pueo-labs/SeeFi`, formerly `roomwave`), not a cleared trademark; [SeeFi](https://github.com/KuntaHu/SeeFi) has been used in unrelated software and [Roomwave](https://apps.apple.com/au/app/roomwave/id6845715900) is an unrelated Wi-Fi heatmap app. Read [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating RF hardware.
+Design-stage research plan now backing the shipped **pure-Rust workstation** (`seefi`, `seefi-ui`, 7-mode 2D+3D physics engine, zero-hardware OS Wi-Fi scan, live software adapters, and Windows `HackRF Pro r1.2` receive-only smoke capture). Formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open. SeeFi is the working app/repository name (`pueo-labs/SeeFi`, formerly `roomwave`), not a cleared trademark; [SeeFi](https://github.com/KuntaHu/SeeFi) has been used in unrelated software and [Roomwave](https://apps.apple.com/au/app/roomwave/id6845715900) is an unrelated Wi-Fi heatmap app. Read [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating RF hardware.
 
 ## What has been demonstrated
 
@@ -13,6 +13,16 @@ Design-stage research plan now backing the shipped **`v0.3.0+` pure-Rust worksta
 | [Espressif ESP-CSI](https://github.com/espressif/esp-csi), [ESPectre](https://github.com/francescopace/espectre) | Practical examples of compatible Wi-Fi chips exporting measurements and detecting motion. CSI means channel state information: how a known signal changed on its way to the receiver. | Product-level accuracy, room attribution, and stationary presence are separate tests. |
 | [RuView](https://github.com/ruvnet/RuView) | Source reference for replay, adapter boundaries, and explicitly labelling simulation versus measured results. | A rendered skeleton is not proof of live sensing. Track the input source and model provenance behind each claim. |
 | [IEEE 802.11bf-2025](https://standards.ieee.org/ieee/802.11bf/11574/) | Defines WLAN sensing support. | Does not imply that existing hardware or operating systems expose it. |
+
+## Evidence reviewed in December 2026
+
+- **Changing the device can hurt more than changing the room.** [WiTTA-Bench](https://openaccess.thecvf.com/content/CVPR2026/papers/Li_WiTTA-Bench_Benchmarking_Test-Time_Adaptation_for_WiFi_Sensing_CVPR_2026_paper.pdf) (CVPR 2026) reports this for adapted Wi-Fi sensing models.
+- **Published accuracy may not transfer.** [PINsight](https://arxiv.org/html/2605.04570v2) could not reproduce one system's accuracy in new settings. [A review of a CSI activity benchmark](https://pmc.ncbi.nlm.nih.gov/articles/PMC11679234/) found data leakage between training and test sets.
+- **More links are not always better.** In [a 12-day test with nine ESP32-C3 nodes](https://arxiv.org/abs/2602.10823), one well-placed link beat the full mesh, and placement mattered more than the classifier.
+- **IEEE 802.11bf is still not a usable input.** A search found no named chipset, driver or Linux interface. That is not proof that none exists.
+- **Bluetooth Channel Sounding is worth testing.** Raw measurements from commercial boards are [openly available](https://zenodo.org/records/17347695).
+
+SeeFi's own results on published recordings are in [field evidence](field-evidence.md).
 
 ## First input: HackRF Pro
 

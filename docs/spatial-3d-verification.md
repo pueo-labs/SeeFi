@@ -48,7 +48,7 @@ seefi-ui --live-wifi        # Zero-hardware live OS Wi-Fi spectrum ([B] cycles 2
 
 ![SeeFi 3D through-wall Radio Tomographic Imaging room heatmap](assets/rti-through-wall-3d.png)
 
-*README caption:* Wilson–Patwari Tikhonov-MAP across 12 ESP32 nodes / 66 links (`0.110 m` synthetic through-wall error with 26% dropped links, 90% uncertainty rings).
+*README caption:* Wilson–Patwari Tikhonov-MAP across 12 ESP32 nodes / 66 links (`0.110 m` synthetic through-wall error with 26% dropped links, nominal uncertainty rings).
 
 - **Physical Requirement:** A perimeter mesh of **`N = 8–12` low-cost Wi-Fi / ESP32 transceivers** (`M = 66` criss-crossing bidirectional links for $N = 12$, `29` punching through an interior `-3.2 dB` drywall partition). See [hardware-mesh-guide.md](hardware-mesh-guide.md) and [Foundations #11](foundations/11-radio-tomography-and-inverse-scattering.md) for wiring, theory, and pure-C ESP-NOW firmware.
 - **Exact Inverse Solver ([rti.rs](../crates/seefi-core/src/rti.rs), [rti_ingest.rs](../crates/seefi-core/src/rti_ingest.rs)):** Implements Wilson–Patwari (IEEE TMC 2010) Tikhonov-regularized Gaussian-process tomography via the exact Representer Theorem dual formulation and pure-Rust `66 × 66` Cholesky factorization — plus **masked submatrix factorization $A_{\mathcal{O}\mathcal{O}}$** when real links drop out (preventing MNAR target erasure and honestly inflating posterior uncertainty):

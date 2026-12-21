@@ -99,6 +99,18 @@ Vector 1D trace export (with optical gradient underfill & Max-Hold contour): [as
 
 ![SeeFi zoomed frequency hop with optional keyboard help overlay](assets/zoomed-hop-help.png)
 
+### Short capture: the hop, then the gap
+
+![SeeFi replay of a carrier hopping to 2462 MHz, then a frozen view with a labelled 1.20 s gap](assets/hop-gap-capture.png)
+
+An animated PNG of the synthetic fixture in real time. The cursor sits on 2462 MHz, where the carrier arrives after its hop. The last frame is frozen and shows the gap, which is hatched and labelled instead of being filled in. Recreate it with:
+
+```sh
+seefi verify --out-dir ./out
+seefi render-capture ./out/seefi_canonical_v1.seefi-meta.json --out capture.png \
+  --frames 9 --width 720 --height 540 --cursor-mhz 2462
+```
+
 `seefi-ui` binds `seefi-core`'s exact CPU rasterizer to a minimal native OS window using **`winit 0.30` + `softbuffer 0.4`** (only 2 direct crates, `#![forbid(unsafe_code)]`, `seefi-core` and `seefi-cli` remain strictly at `0` external crates). Wave 7 adds `MouseWheel` zoom, `Up`/`Down`/`PageUp`/`PageDown` frozen time-scrubbing, separate active `playhead_ms` vs `FROZEN` state, and `--live-hackrf` ephemeral live streaming mode.
 
 ### Measured Sustained-Replay Redraw Latency (`seefi-ui --bench`, Release, Windows x64 Host)

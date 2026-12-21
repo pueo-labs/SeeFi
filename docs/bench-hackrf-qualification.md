@@ -1,6 +1,6 @@
 # HackRF Pro Receive-Only Bench Qualification Runbook (Issue `#2`)
 
-> **Epistemic Status:** Software adapter & subprocess fault-handling verified across Linux, Windows, and macOS in CI (`seefi verify-live-adapter`). **Partial physical hardware smoke pass recorded on Windows x64 (`HackRF Pro r1.2`, `fw 2026.01.3`, see §3 below).** Formal calibrated-CW frequency accuracy ($\pm 1$ bin on attenuated bench coax), intentional USB disconnect receipt, and Linux host bench qualification remain open before marking Gate G3 fully qualified. Read [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) (especially RF input power limits: max `-5 dBm` RF amp ON / `+10 dBm` OFF) before connecting any coax or antenna.
+> **Epistemic Status:** Software adapter & subprocess fault-handling verified across Linux, Windows, and macOS in CI (`seefi verify-live-adapter`). **Partial physical hardware smoke pass recorded on Windows x64 (`HackRF Pro r1.2`, `fw 2026.01.3`, see §3 below).** Formal calibrated-CW frequency accuracy ($\pm 1$ bin on attenuated bench coax), intentional USB disconnect receipt, and Linux host bench qualification remain open before marking Gate G3 fully qualified. Read [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) (especially the `-5 dBm` input limit) before connecting any coax or antenna.
 
 ---
 
@@ -33,11 +33,13 @@ Qualify on a named Linux host with official `hackrf-tools` installed (verified f
    seefi render ./bench-cw-receipt/hackrf_live_bench.seefi-meta.json \
      --out ./bench-cw-receipt/bench-cw.png
    ```
-   - Confirm peak bin frequency matches the known CW source within $\pm 1$ bin width.
+   - Run `seefi hackrf-cw ./bench-cw-receipt/hackrf_live_bench.seefi-meta.json --cw-mhz <F>`. Every sweep must show an unclipped carrier within $\pm 1$ bin of the known frequency. The whole span is searched, so a stronger spur fails the check.
+   - For the linearity table, record one session per attenuator step at a fixed gain, list them as `input_db,meta_json` rows, and run `seefi hackrf-linearity steps.csv --cw-mhz <F>`.
    - Confirm units display `dBFS (uncal)` (never `dBm` without a recorded calibration certificate).
 4. **Intentional USB disconnect recovery check:**
    - Start a `seefi live-hackrf --max-sweeps 200 --record-out ./bench-disconnect` run and unplug the HackRF mid-session.
-   - Confirm `seefi summarize` reports an explicit `DEVICE DISCONNECT` gap band and exits cleanly with zero orphaned `hackrf_sweep` process (`pgrep hackrf_sweep` returns empty).
+   - Confirm `seefi hackrf-disconnect <META_JSON>` reports the gap and the session exits cleanly with zero orphaned `hackrf_sweep` process (`pgrep hackrf_sweep` returns empty).
+   **Frequency convention:** `hackrf_sweep` prints FFT bin `1 + 5N/8 + i` as column `i`, so column `i` is centered at `hz_low + (i + 1) × width` ([source](https://github.com/greatscottgadgets/hackrf/blob/master/host/hackrf-tools/src/hackrf_sweep.c)). Since `v0.5.0` the importer applies this offset. Earlier versions showed HackRF frequencies one bin too low. Vendor timestamps are local time without a zone, so SeeFi keeps only elapsed time.
 5. **Document Probability of Intercept (POI) caveat:** Per [Foundations #02](foundations/02-sdr-spectral-estimation-and-hackrf.md), a stepped wideband sweep is *not* a simultaneous snapshot—short ($50\text{--}500\,\mu\text{s}$) bursts will frequently be missed between dwell windows.
 
 ---

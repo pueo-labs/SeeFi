@@ -23,6 +23,30 @@ Per [ADR-5](roadmap.md) and [Foundations #03](foundations/03-wifi-csi-hardware-a
 
 ---
 
+### Recording and judging commands
+
+```sh
+# Day 1: record quiet sessions (repeat per session).
+cat /dev/ttyACM0 | seefi live-csi --source-file - --channel 36 --max-seconds 1800 \
+  --session-id day1-empty --label quiet-empty --record-out day1-empty.seefi-csi
+
+# Freeze the detectors, naming the ONE that the holdout will judge.
+seefi csi-freeze --primary b1-espectre-mvs --out day1.seefi-freeze day1-empty.seefi-csi
+
+# Day 2 or later: record the holdout, list it as file,onset_ms, and score it once.
+seefi csi-qualify --frozen day1.seefi-freeze --manifest holdout.csv --report-out report.txt
+```
+
+- Session files hold amplitudes only, with no MAC addresses. They cannot be committed to this repository.
+- Only the primary detector can pass. The other three are reported as `EXPLORATORY`, because choosing the best of four afterwards would inflate the chance of a false pass.
+- Holdout sessions must be captured at least 12 hours after the last Day-1 session and after the freeze. Calibration files are refused.
+- Time when the detector was unavailable does not count toward the 3 hours. A detector also fails if it spends more than 1% of still time in alarm, since one alarm that never clears is only one event.
+- An alarm that was already on when motion started does not count as a detection.
+
+[Published recordings](field-evidence.md) suggest that these detectors miss much real motion, so expect this bench to fail them until they improve.
+
+---
+
 ## 2. Calibrated Non-Human Mechanical Fixture ([Foundations #07](foundations/07-electromagnetism-scattering-and-noise-physics.md))
 
 To isolate electromagnetic physics from human privacy risks and behavioral variance:

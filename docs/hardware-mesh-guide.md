@@ -144,6 +144,8 @@ void loop() {
     last_slot = slot;
     rti_beacon_t pkt = { .tx_id = NODE_ID, .seq = ++seq_num };
     memcpy(pkt.last_rssi, heard_rssi, sizeof(heard_rssi));
+    // Report each reading once. Otherwise a dead link keeps repeating its last value.
+    memset(heard_rssi, 0, sizeof(heard_rssi));
     esp_now_send(BROADCAST_MAC, (const uint8_t *)&pkt, sizeof(pkt));
   }
 }
@@ -151,7 +153,7 @@ void loop() {
 
 ### 4. Pipe Live ESP32 Serial Telemetry Directly Into SeeFi
 
-Leave the room still for the first ~2 seconds so SeeFi auto-learns the quiet-room trimmed-median baseline (`5` samples/link default in `seefi-ui`; customizable via `--cal-samples <N>` in `seefi live-rti`), then walk behind the interior drywall:
+Leave the room still while SeeFi learns each link's quiet level **and its noise**. The default is `5` samples per link, which gives a rough noise estimate; use `--cal-samples 50` (a few seconds) with real radios. SeeFi then averages the last second of reports from each link and only draws a hotspot that stands 5 standard deviations above what noise alone produces. With fewer than 70% of links online the result is `unavailable`. Then walk behind the interior drywall:
 
 ```sh
 # Linux / macOS: pipe USB-UART gateway directly into live 3D Through-Wall RTI GUI
@@ -164,6 +166,23 @@ seefi live-rti --source-file mesh_capture.csv --room room.json --render-out live
 # Verify the streaming ingestor & 25% link-drop masked solver offline without hardware
 seefi verify-rti-stream
 ```
+
+An ordinary file is labelled `REPLAY`. A pipe or serial device is labelled `LIVE`.
+
+### 5. Audit the mesh before trusting it (HQ-3)
+
+```sh
+# Stage 1: a still room for 12 hours. Checks delivery, reciprocity, drift and false hotspots.
+cat /dev/ttyUSB0 | tee soak.csv | seefi rti-soak --source-file - --room room.json
+
+# Stages 2-3: a target at surveyed positions. truth.csv holds ts_ms,x_m,y_m in gateway time.
+cat /dev/ttyUSB0 | tee sweep.csv | seefi rti-accuracy --source-file - --truth truth.csv --room room.json
+
+# What to expect from this room layout, in simulation, at 0.5 dB of link noise.
+seefi rti-accuracy --simulate-noise-db 0.5 --room room.json
+```
+
+Only a live log can pass. The limits come from [Foundations #11, Table 6](foundations/11-radio-tomography-and-inverse-scattering.md). Simulation shares SeeFi's own radio model, so real errors are larger; see [field evidence](field-evidence.md).
 
 ---
 
@@ -189,7 +208,7 @@ See [bench-csi-qualification.md](bench-csi-qualification.md) for the full calibr
 | Hardware | Capabilities Supported by SeeFi | Required Notes |
 |---|---|---|
 | **HackRF One / HackRF Pro** (`1 MHz – 6 GHz`, single RX) | Live wideband 2D Spectrum + 3D Topographic Spectral Landscape via `seefi live-hackrf` / `seefi-ui --live-hackrf` | Strictly receive-only (`hackrf_sweep` subprocess); see [bench-hackrf-qualification.md](bench-hackrf-qualification.md). Single-channel RX cannot perform simultaneous coherent AoA or dual-antenna holography. |
-| **5-Channel KrakenSDR** (shared-LO RTL-SDR array) | Offline/synthetic **MUSIC Angle-of-Arrival** solver verified in [`localize.rs`](../crates/seefi-core/src/localize.rs); live KrakenSDR covariance pipe adapter planned (hardware-pending) | Odd `M = 5` UCA geometry is strictly ambiguity-free at $R = 0.42\lambda$ (Theorem 1.1, [Foundations #12](foundations/12-array-signal-processing-music-esprit-and-ftm.md)); requires built-in noise-source phase calibration before bearing extraction. |
+| **5-Channel KrakenSDR** (shared-LO RTL-SDR array) | Offline/synthetic **MUSIC Angle-of-Arrival** solver verified in [`localize.rs`](../crates/seefi-core/src/localize.rs); `seefi kraken-fix` triangulates bearing logs saved in the Kraken App CSV format, and `seefi array-phase` audits channel phase drift from `unix_ms,phase0,phase1,...` rows (HQ-4, at most 5° per recalibration interval) | Odd `M = 5` UCA geometry is strictly ambiguity-free at $R = 0.42\lambda$ (Theorem 1.1, [Foundations #12](foundations/12-array-signal-processing-music-esprit-and-ftm.md)); requires built-in noise-source phase calibration before bearing extraction. |
 | **Dual-Channel Shared-LO SDR** (BladeRF 2.0 micro xA4 / USRP B210) | Offline/synthetic two-antenna **Through-Wall Wi-Fi Holography** solver verified in [`holography.rs`](../crates/seefi-core/src/holography.rs); live dual-RX hardware ingestor planned (hardware-pending) | Requires shared LO between `SCAN` and `REF` ports + millimeter-level probe tracking ($\sigma_p < 4\text{ mm}$ at `5.8 GHz`); see [Foundations #13](foundations/13-rf-holography-sar-and-passive-bistatic-radar.md). |
 
 See also: [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) · [3D Spatial Verification](spatial-3d-verification.md) · [Engineering Roadmap](roadmap.md).

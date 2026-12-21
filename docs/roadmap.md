@@ -1,6 +1,6 @@
 # Engineering Roadmap & Wave Schedule
 
-> **Current Status (`v0.4.2` shipped — Waves 0–22 complete):** Waves **0–22** are implemented, tested, and **100% green across Linux, macOS, and Windows CI** (`0` external crates in `seefi-core` + `seefi-cli`, `winit 0.30` + `softbuffer 0.4` in `seefi-ui`, `#![forbid(unsafe_code)]`, **zero Python** anywhere). Linux x86_64 release binaries are built in Ubuntu 22.04 (glibc 2.35). A receive-only Windows x64 smoke capture on a real physical **HackRF Pro r1.2** (`fw 2026.01.3`) succeeded with `0` dropped bins and `0` gaps across 2.4 GHz & 5 GHz; formal calibrated-CW Gate G3 and physical ESP32 CSI/RTI/UCA lab qualifications remain explicitly open on the Hardware Qualification Track below.
+> **Current status (`v0.5.0`, Waves 0–30 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core` and `seefi-cli`. The solver and motion detectors have now been tested on [published measurements of real people](field-evidence.md): finding people works, and motion detection does not work well enough yet. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
 
 See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating any live RF hardware.
 
@@ -30,7 +30,9 @@ flowchart LR
     W19 --> W20["Wave 20: UI QoL Polish,\nHUD Toasts & v0.4.0 Release"]
     W20 --> W21["Wave 21: glibc 2.35 Linux release\nand honest installer"]
     W21 --> W22["Wave 22: README stills, Windows installer,\nmodal help, argument guards"]
-    W22 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
+    W22 --> W23["Waves 23-28: bench tools\nfor every hardware gate"]
+    W23 --> W29["Waves 29-30: v0.5.0\ntested on real recordings"]
+    W29 -. "Owned Lab Hardware" .-> HQ["Physical Qualification\nHQ-1 HackRF CW | HQ-2 CSI | HQ-3 RTI | HQ-4 UCA"]
 ```
 
 ---
@@ -98,22 +100,55 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - **Desktop:** the `?` help card consumes keys and the scroll wheel until it closes. `Q` still quits. A frozen live session redraws when new sweeps arrive, so the picture matches the buffer. The window title follows the active mode. `[` and `]` outside holography show the new scale span.
 - **Argument guards:** a replay `--stem` must be one filename of letters, digits, `.`, `_`, or `-`, so it cannot write outside `--out-dir`. A HackRF `--serial` must be letters and digits, so it cannot be passed through as extra `hackrf_sweep` flags. The oversized `.seefi-bin` entry-count rejection is tested against the real header. Package version is **`0.4.2`**. `CORE_SCHEMA_VERSION` stays **`0.4.0`**.
 
+### Waves 23–28 — Tools for the hardware gates, and defects found on the way (`v0.5.0`, `Done`)
+
+| Wave | Delivered |
+|---|---|
+| **23** | ESP-CSI parsing rebuilt from Espressif's real column layouts. Clock wrap and reboots are handled, damaged rows are refused, and timestamps are never invented. |
+| **24** | `live-csi --record-out`, `csi-freeze` and `csi-qualify`. One detector is named before the holdout, unavailable time is not counted, and a stuck alarm fails. |
+| **25** | `hackrf-cw`, `hackrf-linearity` and `hackrf-disconnect`. HackRF frequencies were one bin too low and are now corrected at import. |
+| **26** | `rti-soak`, `rti-accuracy` and `array-phase` for HQ-3 and HQ-4. |
+| **27** | `kraken-fix` for KrakenSDR bearing logs, and `render-capture` for animated captures. |
+| **28** | One CI workflow on `main`, corrected input-power advice, and a firmware sketch that no longer repeats readings from dead links. |
+
+### Waves 29–30 — First tests on real measurements (`v0.5.0`, `Done`)
+- **Wave 29:** `field-rti` and `field-csi` run SeeFi on published recordings of real people. Results are in [field-evidence.md](field-evidence.md).
+- **Wave 30:** RTI measures each link's noise, averages one second of reports, and sets its threshold from that noise. False hotspots in a real empty room fell from 89 of 100 images to 0. The cost is that single, unaveraged readings now locate fewer people (75% instead of 100%), so averaging matters. The "90%" ring claim was removed because the ring did not hold for several people.
+
 ---
 
-## 5. Physical Hardware Qualification Track (Owned Lab Equipment)
+## 5. What would make SeeFi ten times better
+
+SeeFi shows radio that people cannot see, and says plainly how far the picture can be trusted. Its weak point is that most of its proof comes from signals it made itself. The next waves aim at that first, then at reaching more people.
+
+| Priority | Theme | Why |
+|---:|---|---|
+| **1** | **Detect real motion reliably** | The best detector caught 5 of 9 real motion blocks. |
+| **2** | **Uncertainty that holds on real data** | The ring fails when several people are present. |
+| **3** | **Say what a setup can see before anyone buys it** | Placement matters more than the algorithm, and people choose it blind. |
+| **4** | **Run in a browser with nothing to install** | The core has no dependencies, so most people could try it in seconds. |
+| **5** | **Open the recordings people already have** | RTL-SDR sweeps and SigMF files are far more common than HackRF ones. |
+| **6** | **Bluetooth Channel Sounding ranging** | New phones and boards measure distance directly, and open recordings exist. |
+| **7** | **Smooth 3D on ordinary laptops** | 3D modes draw at 20–60 ms per frame on one core. |
+
+Each theme has an issue with acceptance criteria in the [issue tracker](https://github.com/pueo-labs/SeeFi/issues).
+
+---
+
+## 6. Physical Hardware Qualification Track (Owned Lab Equipment)
 
 Physical hardware qualification runs are tracked strictly separately from offline software waves so synthetic/CI passes are never misrepresented as RF lab certification:
 
 | Gate | Target Hardware | Runbook & Objective | Status |
 |---|---|---|---|
 | **HQ-1 (Gate G3)** | **HackRF Pro** (receive-only) | Windows x64 `HackRF Pro r1.2` (`fw 2026.01.3`) smoke test passed (`120 sweeps/s` @ 2.4 GHz, `12 GHz/s` @ 5 GHz, `0` drops/gaps). Remaining: attenuated CW frequency accuracy ($\pm 1$ bin), full stepped linearity table, USB disconnect recovery receipt ([bench-hackrf-qualification.md](bench-hackrf-qualification.md)). | **Partial (Smoke Pass)** |
-| **HQ-2 (Gate G5)** | **ESP32-S3 / ESP32-C5** CSI link | $\ge 200\text{ Hz}$ sounding, calibrated vertical-cylinder fixture, Day-1 freeze → Spillover Gate ($\text{SRR} \ge 6\text{ dB}$) → $\ge 3\text{ hr}$ blind Day-2+ $\mathcal{H}_0$ holdout ([bench-csi-qualification.md](bench-csi-qualification.md)). | **Pending Hardware** |
-| **HQ-3 (Gate G6)** | **8–12× ESP32** RTI mesh | Synchronized token-passing TDMA ring, 12 hr null-room soak ($\text{PDR} \ge 98\%$), through-drywall RMSE & 90% ring calibration audit ([hardware-mesh-guide.md](hardware-mesh-guide.md), [foundations/11](foundations/11-radio-tomography-and-inverse-scattering.md)). | **Pending Hardware** |
-| **HQ-4 (Gate G7)** | **KrakenSDR** / Dual-RX SDR | 5-channel shared-LO noise-source phase drift audit + outdoor/indoor MUSIC AoA & TDOA verification; optional shared-LO dual-RX 2D gantry metallic-cross holography bench ([foundations/12](foundations/12-array-signal-processing-music-esprit-and-ftm.md), [foundations/13](foundations/13-rf-holography-sar-and-passive-bistatic-radar.md)). | **Pending Hardware** |
+| **HQ-2 (Gate G5)** | **ESP32-S3 / ESP32-C5** CSI link | $\ge 200\text{ Hz}$ sounding, calibrated vertical-cylinder fixture, Day-1 freeze → Spillover Gate ($\text{SRR} \ge 6\text{ dB}$) → $\ge 3\text{ hr}$ blind Day-2+ $\mathcal{H}_0$ holdout ([bench-csi-qualification.md](bench-csi-qualification.md)). Tools: `csi-freeze`, `csi-qualify`. | **Tools ready, pending hardware** |
+| **HQ-3 (Gate G6)** | **8–12× ESP32** RTI mesh | Synchronized token-passing TDMA ring, 12 hr null-room soak ($\text{PDR} \ge 98\%$), through-drywall RMSE & 90% ring calibration audit ([hardware-mesh-guide.md](hardware-mesh-guide.md), [foundations/11](foundations/11-radio-tomography-and-inverse-scattering.md)). | **Tools ready, pending hardware** |
+| **HQ-4 (Gate G7)** | **KrakenSDR** / Dual-RX SDR | 5-channel shared-LO noise-source phase drift audit + outdoor/indoor MUSIC AoA & TDOA verification; optional shared-LO dual-RX 2D gantry metallic-cross holography bench ([foundations/12](foundations/12-array-signal-processing-music-esprit-and-ftm.md), [foundations/13](foundations/13-rf-holography-sar-and-passive-bistatic-radar.md)). | **Tools ready, pending hardware** |
 
 ---
 
-## 6. Documentation & Foundations Traceability
+## 7. Documentation & Foundations Traceability
 
 - **Verification & Visual Proof:** [visual-verification.md](visual-verification.md) · [spatial-3d-verification.md](spatial-3d-verification.md) · [csi-offline-verification.md](csi-offline-verification.md)
 - **Hardware & Legal Guides:** [hardware-mesh-guide.md](hardware-mesh-guide.md) · [legal-and-responsible-use.md](legal-and-responsible-use.md) · [bench-hackrf-qualification.md](bench-hackrf-qualification.md) · [bench-csi-qualification.md](bench-csi-qualification.md)

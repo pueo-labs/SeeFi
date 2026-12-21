@@ -1,6 +1,6 @@
 # Track 2 Offline CSI Verification & Gate G4 Baselines (Issue `#1`)
 
-> **Epistemic Status:** All results below come from **deterministic physics-grounded `SYNTHETIC` CSI sessions** (20 MHz, 5.18 GHz, 52 active OFDM subcarriers, `200 Hz` sounding, IEEE 802.11 TGn-like $\tau_{\text{rms}} \approx 18\text{ ns}$ multipath + random CFO/PDD phase impairments + discrete `+3 dB` AGC jumps). **No physical Wi-Fi CSI hardware test has been run yet.** Never treat synthetic offline verification as room or hardware qualification.
+> **Epistemic Status:** All results below come from **deterministic physics-grounded `SYNTHETIC` CSI sessions** (20 MHz, 5.18 GHz, 52 active OFDM subcarriers, `200 Hz` sounding, IEEE 802.11 TGn-like $\tau_{\text{rms}} \approx 18\text{ ns}$ multipath + random CFO/PDD phase impairments + discrete `+3 dB` AGC jumps). **No physical Wi-Fi CSI bench has been run yet.** On [published recordings of a real person](field-evidence.md) the same detectors missed between 4 and all 9 of 9 motion blocks. Never treat synthetic offline verification as room or hardware qualification.
 
 Reproduce locally with `0` external crates:
 

@@ -42,7 +42,7 @@ SeeFi is provided **"AS IS"**, without warranty of any kind, express or implied,
 
 Improper RF connections can permanently damage SDR receivers (including HackRF Pro, KrakenSDR, BladeRF, and USRP front-ends):
 
-1. **Maximum RX input power:** Never connect a transmitter, Wi-Fi router antenna port, or signal generator directly to a HackRF Pro / SDR RF input without verified inline attenuation. Standard HackRF maximum safe input power is **`-5 dBm` (RF amp ON)** or **`+10 dBm` (RF amp OFF)** — exceeding this destroys the front-end LNA/mixer instantaneously.
+1. **Maximum RX input power:** Never connect a transmitter, Wi-Fi router antenna port, or signal generator directly to a HackRF Pro / SDR RF input without verified inline attenuation. Keep the input at or below **`-5 dBm`**. The [HackRF One documentation](https://hackrf.readthedocs.io/en/latest/hackrf_one.html) gives that as the maximum and warns that more can cause permanent damage. It says `+10 dBm` is possible only in theory with the front-end amplifier off, and that a software or user error could turn the amplifier on. The [HackRF Pro page](https://hackrf.readthedocs.io/en/latest/hackrf_pro.html) states no maximum, so use the same limit and an external attenuator.
 2. **Default RF amp OFF:** SeeFi keeps the HackRF RF front-end amplifier (`--amp`) **disabled by default** for maximum linearity and hardware safety.
 3. **Antenna DC Bias-T safety:** Never enable SDR antenna port DC bias-T power into DC-shorted antennas, passive couplers, or test instruments without a verified DC block.
 4. **ESD & mechanical safety:** Ground yourself before handling exposed SMA/PCB antennas; secure tripods, masts, and USB cabling cleanly when deploying multi-node ESP32 test rings.
