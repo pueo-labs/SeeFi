@@ -190,6 +190,9 @@ function Invoke-ReleaseInstall {
             Write-ErrLine "Existing binaries and PATH were not changed."
             return 2
         }
+        if (-not (Test-ReleaseAttestation -ArchivePath $zipPath -AssetName $asset -ExplicitBase $explicit)) {
+            return 2
+        }
 
         Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
         $cliSrc = Join-Path $tmp $BinName
@@ -249,6 +252,33 @@ public class $ClassName {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $Path)) {
         throw "failed to compile probe stub $Path"
     }
+}
+
+function Test-ReleaseAttestation {
+    param([string]$ArchivePath, [string]$AssetName, [bool]$ExplicitBase)
+    if ($ExplicitBase) {
+        Write-Host "Note: SEEFI_RELEASE_BASE is set; verified SHA-256 checksum only (GitHub build provenance attestation was not checked)."
+        return $true
+    }
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    if ($ghCmd) {
+        $prevToken = $env:GH_TOKEN
+        if (-not $env:GH_TOKEN -and $env:GITHUB_TOKEN) { $env:GH_TOKEN = $env:GITHUB_TOKEN }
+        try {
+            & $ghCmd.Source attestation verify $ArchivePath --repo $Repo --signer-workflow "pueo-labs/SeeFi/.github/workflows/release.yml" *> $null
+            if ($LASTEXITCODE -ne 0) {
+                Write-ErrLine "error: GitHub build provenance attestation failed for $AssetName"
+                Write-ErrLine "Existing binaries and PATH were not changed."
+                return $false
+            }
+            return $true
+        }
+        finally {
+            $env:GH_TOKEN = $prevToken
+        }
+    }
+    Write-Host "Note: gh CLI not found; verified SHA-256 checksum only (GitHub build provenance attestation was not checked)."
+    return $true
 }
 
 function New-ReleaseCase {
@@ -335,6 +365,31 @@ function Invoke-InstallerSelfTest {
         if ($status -ne 2) { throw "bad checksum returned $status, expected 2" }
         Assert-Sentinels $badSum
         if ($script:UserPathEdits -ne 0) { throw "bad checksum edited PATH" }
+
+        $attDir = Join-Path $stubDir "att"
+        $attBin = Join-Path $attDir "bin"
+        New-Item -ItemType Directory -Force -Path $attBin | Out-Null
+        $attArchive = Join-Path $attDir "sample.zip"
+        Set-Content -LiteralPath $attArchive -Value "zip" -Encoding ascii
+        $prevPath = $env:Path
+        try {
+            Set-Content -LiteralPath (Join-Path $attBin "gh.cmd") -Value "@echo off`r`necho %* > `"$attDir\gh.args`"`r`nexit /b 1`r`n" -Encoding ascii
+            $env:Path = $attBin
+            if (Test-ReleaseAttestation -ArchivePath $attArchive -AssetName "sample.zip" -ExplicitBase $false) {
+                throw "failing gh attestation verify was not rejected"
+            }
+            Set-Content -LiteralPath (Join-Path $attBin "gh.cmd") -Value "@echo off`r`necho %* > `"$attDir\gh.args`"`r`nexit /b 0`r`n" -Encoding ascii
+            if (-not (Test-ReleaseAttestation -ArchivePath $attArchive -AssetName "sample.zip" -ExplicitBase $false)) {
+                throw "passing gh attestation verify failed"
+            }
+            $ghArgs = Get-Content -LiteralPath (Join-Path $attDir "gh.args") -Raw
+            if ($ghArgs -notmatch '--signer-workflow\s+pueo-labs/SeeFi/\.github/workflows/release\.yml') {
+                throw "gh attestation verify did not pin signer workflow: $ghArgs"
+            }
+        }
+        finally {
+            $env:Path = $prevPath
+        }
 
         $userPathAfter = [Environment]::GetEnvironmentVariable("Path", "User")
         if ($userPathBefore -ne $userPathAfter) { throw "User PATH changed during the self-test" }

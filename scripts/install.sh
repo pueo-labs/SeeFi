@@ -60,6 +60,26 @@ verify_sha256() {
     fi
 }
 
+verify_release_attestation() {
+    archive_path="$1"
+    asset_name="$2"
+    if [ -n "${SEEFI_RELEASE_BASE:-}" ]; then
+        say "Note: SEEFI_RELEASE_BASE is set; verified SHA-256 checksum only (GitHub build provenance attestation was not checked)."
+        return 0
+    fi
+    if command -v gh >/dev/null 2>&1; then
+        if ! GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}" gh attestation verify "$archive_path" \
+            --repo "$REPO" \
+            --signer-workflow "pueo-labs/SeeFi/.github/workflows/release.yml" >/dev/null; then
+            printf 'error: GitHub build provenance attestation failed for %s\n' "$asset_name" >&2
+            return 1
+        fi
+        return 0
+    fi
+    say "Note: gh CLI not found; verified SHA-256 checksum only (GitHub build provenance attestation was not checked)."
+    return 0
+}
+
 release_base() {
     if [ -n "${SEEFI_RELEASE_BASE:-}" ]; then
         printf '%s\n' "$SEEFI_RELEASE_BASE"
@@ -246,6 +266,12 @@ try_release_install() {
         return 2
     fi
     if ! verify_sha256 "${tmp_dir}/${asset}" "$expected"; then
+        rm -rf "$tmp_dir"
+        trap - EXIT INT TERM
+        printf '%s\n' "Existing binaries and PATH were not changed." >&2
+        return 2
+    fi
+    if ! verify_release_attestation "${tmp_dir}/${asset}" "$asset"; then
         rm -rf "$tmp_dir"
         trap - EXIT INT TERM
         printf '%s\n' "Existing binaries and PATH were not changed." >&2
@@ -579,6 +605,39 @@ EOF
     fi
     assert_unchanged "$dest" "$profile"
     say "checksum mismatch left the existing install alone"
+
+    # Build provenance attestation checks: failing gh attestation blocks, passing gh pins signer workflow, missing gh states SHA-256 only.
+    att_dir="${work}/att"
+    mkdir -p "$att_dir/bin" "$att_dir/emptybin"
+    printf 'archive-bytes\n' >"${att_dir}/sample.tar.gz"
+    write_fake_bin "${att_dir}/bin/gh" 'printf "%s\n" "$*" > "'"${att_dir}"'/gh.args"; exit 1'
+    status=0
+    (
+        SEEFI_RELEASE_BASE=""
+        PATH="${att_dir}/bin:${PATH}"
+        verify_release_attestation "${att_dir}/sample.tar.gz" "sample.tar.gz"
+    ) >/dev/null 2>"${att_dir}/att.err" || status=$?
+    if [ "$status" -eq 0 ] || ! grep -q "attestation failed" "${att_dir}/att.err"; then
+        err "failing gh attestation verify was not rejected"
+    fi
+    write_fake_bin "${att_dir}/bin/gh" 'printf "%s\n" "$*" > "'"${att_dir}"'/gh.args"; exit 0'
+    (
+        SEEFI_RELEASE_BASE=""
+        PATH="${att_dir}/bin:${PATH}"
+        verify_release_attestation "${att_dir}/sample.tar.gz" "sample.tar.gz"
+    ) || err "passing gh attestation verify failed"
+    if ! grep -q -- "--signer-workflow pueo-labs/SeeFi/.github/workflows/release.yml" "${att_dir}/gh.args"; then
+        err "gh attestation verify did not pin release.yml signer workflow"
+    fi
+    no_gh_out="$(
+        SEEFI_RELEASE_BASE=""
+        PATH="${att_dir}/emptybin"
+        verify_release_attestation "${att_dir}/sample.tar.gz" "sample.tar.gz"
+    )"
+    if ! printf '%s\n' "$no_gh_out" | grep -q "verified SHA-256 checksum only"; then
+        err "missing gh fallback did not state SHA-256 only"
+    fi
+    say "attestation checks: fail closed, pinned signer workflow, honest fallback"
 
     rm -rf "$work"
     trap - EXIT INT TERM
