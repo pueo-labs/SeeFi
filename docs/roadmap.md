@@ -154,7 +154,7 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 ### Wave 40 — Bug hunt and security review (`v0.11.0`, `Done`)
 - **Live radio tomography could show old data as live.** After a gateway restart, one garbled time or one stray byte, the picture froze or went blind. The tracker now follows a restart, needs a second packet before it believes a large jump in time, and reads any byte. The desktop app stops showing people when the mesh goes silent, and labels a recorded file as a replay.
 - **Damaged or hostile files.** A few hundred bytes could ask for gigabytes of memory or run for minutes. Sweep recordings, room files and MAT files now have limits, and text from files can no longer send commands to the terminal. Room files are limited to 50 m and 32 nodes.
-- **Releases.** Only the last release job can write to the repository, every action is pinned to a commit, and each file is signed with where it was built. From `v0.11.0`, `gh attestation verify <FILE> --repo pueo-labs/SeeFi` checks it.
+- **Releases.** Only the last release job can write to the repository, every action is pinned to a commit, and each file is signed with where it was built. From `v0.11.0`, `gh attestation verify <FILE> --repo pueo-labs/SeeFi` checks it; `v0.11.1` adds automatic `gh attestation verify` enforcement in `install.sh`/`install.ps1` (with honest SHA-256-only fallback when `gh` is absent or unauthenticated) and draft-before-publish immutable releases.
 - **Installer.** It stops if it cannot back up the installed version. Before, two failures together could delete it.
 - **Smaller fixes.** `rtl_power` scans survive the autumn clock change, and the browser viewer zooms around the pointer and shows errors during a case.
 
