@@ -262,6 +262,15 @@ function Test-ReleaseAttestation {
     }
     $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
     if ($ghCmd) {
+        $hasAuth = [bool]($env:GH_TOKEN -or $env:GITHUB_TOKEN)
+        if (-not $hasAuth) {
+            & $ghCmd.Source auth status *> $null
+            if ($LASTEXITCODE -eq 0) { $hasAuth = $true }
+        }
+        if (-not $hasAuth) {
+            Write-Host "Note: gh CLI is not authenticated (set GH_TOKEN or run gh auth login); verified SHA-256 checksum only (GitHub build provenance attestation was not checked)."
+            return $true
+        }
         $prevToken = $env:GH_TOKEN
         if (-not $env:GH_TOKEN -and $env:GITHUB_TOKEN) { $env:GH_TOKEN = $env:GITHUB_TOKEN }
         try {
@@ -372,13 +381,17 @@ function Invoke-InstallerSelfTest {
         $attArchive = Join-Path $attDir "sample.zip"
         Set-Content -LiteralPath $attArchive -Value "zip" -Encoding ascii
         $prevPath = $env:Path
+        $prevGhToken = $env:GH_TOKEN
+        $prevGithubToken = $env:GITHUB_TOKEN
         try {
-            Set-Content -LiteralPath (Join-Path $attBin "gh.cmd") -Value "@echo off`r`necho %* > `"$attDir\gh.args`"`r`nexit /b 1`r`n" -Encoding ascii
+            $env:GH_TOKEN = ""
+            $env:GITHUB_TOKEN = ""
+            Set-Content -LiteralPath (Join-Path $attBin "gh.cmd") -Value "@echo off`r`nif `"%1`"==`"auth`" exit /b 0`r`necho %* > `"$attDir\gh.args`"`r`nexit /b 1`r`n" -Encoding ascii
             $env:Path = $attBin
             if (Test-ReleaseAttestation -ArchivePath $attArchive -AssetName "sample.zip" -ExplicitBase $false) {
                 throw "failing gh attestation verify was not rejected"
             }
-            Set-Content -LiteralPath (Join-Path $attBin "gh.cmd") -Value "@echo off`r`necho %* > `"$attDir\gh.args`"`r`nexit /b 0`r`n" -Encoding ascii
+            Set-Content -LiteralPath (Join-Path $attBin "gh.cmd") -Value "@echo off`r`nif `"%1`"==`"auth`" exit /b 0`r`necho %* > `"$attDir\gh.args`"`r`nexit /b 0`r`n" -Encoding ascii
             if (-not (Test-ReleaseAttestation -ArchivePath $attArchive -AssetName "sample.zip" -ExplicitBase $false)) {
                 throw "passing gh attestation verify failed"
             }
@@ -386,9 +399,15 @@ function Invoke-InstallerSelfTest {
             if ($ghArgs -notmatch '--signer-workflow\s+pueo-labs/SeeFi/\.github/workflows/release\.yml') {
                 throw "gh attestation verify did not pin signer workflow: $ghArgs"
             }
+            Set-Content -LiteralPath (Join-Path $attBin "gh.cmd") -Value "@echo off`r`nif `"%1`"==`"auth`" exit /b 1`r`nexit /b 9`r`n" -Encoding ascii
+            if (-not (Test-ReleaseAttestation -ArchivePath $attArchive -AssetName "sample.zip" -ExplicitBase $false)) {
+                throw "unauthenticated gh fallback failed"
+            }
         }
         finally {
             $env:Path = $prevPath
+            $env:GH_TOKEN = $prevGhToken
+            $env:GITHUB_TOKEN = $prevGithubToken
         }
 
         $userPathAfter = [Environment]::GetEnvironmentVariable("Path", "User")
