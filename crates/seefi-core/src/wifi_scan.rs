@@ -273,6 +273,12 @@ pub fn parse_windows_netsh_wlan(
     out
 }
 
+/// Undo NetworkManager's `nm_wifi_utils_level_to_quality`: -100 dBm is 0% and -40 dBm is 100%.
+/// This is not the Windows mapping. 100% means -40 dBm or stronger, because the source clamps.
+fn nmcli_signal_to_dbm(percent: f32) -> f32 {
+    -100.0 + 0.6 * percent.clamp(0.0, 100.0)
+}
+
 /// Parse Linux `nmcli -t -f BSSID,CHAN,SIGNAL,FREQ,SSID dev wifi list` output.
 #[must_use]
 pub fn parse_linux_nmcli_terse(
@@ -322,7 +328,7 @@ pub fn parse_linux_nmcli_terse(
             channel: chan,
             center_mhz,
             bandwidth_mhz: 20,
-            rssi_dbm: (-100.0 + 0.5 * sig_pct.clamp(0.0, 100.0)).clamp(-100.0, -30.0),
+            rssi_dbm: nmcli_signal_to_dbm(sig_pct),
             band,
         });
     }
@@ -1224,6 +1230,13 @@ AA\\:BB\\:CC\\:11\\:22\\:33:6:84:2437 MHz:HomeNet
             linux_obs.len()
         )));
     }
+    // 84% from nmcli is -49.6 dBm; the Windows mapping would give -58 dBm.
+    if (linux_obs[0].rssi_dbm + 49.6).abs() > 0.01 {
+        return Err(CoreError::Render(format!(
+            "Linux nmcli signal expected -49.6 dBm, got {}",
+            linux_obs[0].rssi_dbm
+        )));
+    }
     // Same raw MAC across Windows and Linux must hash to the exact same ephemeral session ID
     if linux_obs[0].anon_id != win_obs[0].anon_id {
         return Err(CoreError::Render(
@@ -1377,6 +1390,23 @@ fn invert_3x3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nmcli_signal_uses_the_network_manager_scale() {
+        // Percentages NetworkManager reports for these driver readings.
+        for (percent, dbm) in [
+            (0.0, -100.0),
+            (34.0, -80.0),
+            (64.0, -62.0),
+            (70.0, -58.0),
+            (90.0, -46.0),
+            (100.0, -40.0),
+        ] {
+            let got = nmcli_signal_to_dbm(percent);
+            assert!((got - dbm).abs() < 0.6, "{percent}% gave {got}, not {dbm}");
+        }
+        assert!((nmcli_signal_to_dbm(250.0) + 40.0).abs() < 1e-3);
+    }
 
     #[test]
     fn wifi_scan_parsers_privacy_scrub_and_walkaround_localization_pass() {
