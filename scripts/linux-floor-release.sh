@@ -4,6 +4,16 @@
 # The caller is the container job. This script does not install host packages.
 set -eu
 
+# The names scripts/install.sh asks for.
+arch=$(uname -m)
+case "$arch" in
+    x86_64 | aarch64) ;;
+    *)
+        printf 'error: no published archive for CPU architecture %s\n' "$arch" >&2
+        exit 1
+        ;;
+esac
+
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
 
@@ -46,7 +56,7 @@ mkdir -p dist/stage
 cp target/release/seefi dist/stage/seefi
 cp target/release/seefi-ui dist/stage/seefi-ui
 chmod 755 dist/stage/seefi dist/stage/seefi-ui
-archive="seefi-linux-x86_64.tar.gz"
+archive="seefi-linux-${arch}.tar.gz"
 tar -czf "dist/${archive}" -C dist/stage seefi seefi-ui
 (
     cd dist
@@ -81,4 +91,4 @@ work=$(mktemp -d)
 "${install_dir}/seefi-ui" --version | tee "${fresh}/seefi-ui-startup.txt"
 printf '%s\n' "UI startup receipt:"
 cat "${fresh}/seefi-ui-startup.txt"
-printf '%s\n' "Synthetic seefi verify passed on the packaged linux-x86_64 archive. This is not a physical radio or room qualification."
+printf '%s\n' "Synthetic seefi verify passed on the packaged linux-${arch} archive. This is not a physical radio or room qualification."

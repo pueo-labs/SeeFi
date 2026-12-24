@@ -69,7 +69,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Window, WindowAttributes, WindowId};
 
 /// A mesh that delivers no picture for this long is reported as silent.
 const RTI_SILENCE: Duration = Duration::from_secs(5);
@@ -894,6 +894,20 @@ impl InstrumentApp {
     }
 }
 
+/// Names the window so Linux desktops can group it and match window rules. On Wayland the
+/// name is the only stable identity a window has: the title changes with the mode.
+#[cfg(target_os = "linux")]
+fn with_app_id(attrs: WindowAttributes) -> WindowAttributes {
+    use winit::platform::{wayland, x11};
+    let attrs = wayland::WindowAttributesExtWayland::with_name(attrs, "seefi-ui", "seefi-ui");
+    x11::WindowAttributesExtX11::with_name(attrs, "seefi-ui", "seefi-ui")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn with_app_id(attrs: WindowAttributes) -> WindowAttributes {
+    attrs
+}
+
 impl ApplicationHandler for InstrumentApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -908,6 +922,7 @@ impl ApplicationHandler for InstrumentApp {
             ))
             .with_inner_size(LogicalSize::new(1440.0, 860.0))
             .with_min_inner_size(LogicalSize::new(800.0, 600.0));
+        let attrs = with_app_id(attrs);
 
         let Ok(win) = event_loop.create_window(attrs) else {
             event_loop.exit();
