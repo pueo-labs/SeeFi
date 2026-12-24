@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-linux:
-    name: Build Release (linux-x86_64)
+    name: Build Release (linux)
     uses: ./.github/workflows/linux-floor.yml
 
   build-browser:

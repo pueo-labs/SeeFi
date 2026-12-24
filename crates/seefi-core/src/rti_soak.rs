@@ -75,7 +75,7 @@ impl Trend {
 
     fn slope(&self) -> Option<f64> {
         let den = self.n * self.tt - self.t * self.t;
-        (den > 1e-9).then(|| (self.n * self.ty - self.t * self.y) / den)
+        (den > 1e-9).then_some((self.n * self.ty - self.t * self.y) / den)
     }
 }
 
