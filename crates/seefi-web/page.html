@@ -8,18 +8,22 @@
 <meta name="color-scheme" content="dark">
 <title>SeeFi viewer</title>
 <style>
-:root { --bg:#14171b; --bar:#1b1f24; --line:#343b45; --text:#ddd9d0; --muted:#9ea6b2; --amber:#e8b04b; }
+:root { --bg:#14171b; --bar:#1b1f24; --line:#343b45; --text:#ddd9d0; --muted:#9ea6b2; --amber:#e8b04b; --green:#4dd08a; }
 * { box-sizing:border-box; }
 html, body { height:100%; margin:0; }
 body { display:flex; flex-direction:column; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, sans-serif; }
-header, .controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px; background:var(--bar); }
-header { border-bottom:1px solid var(--line); }
+header, .controls, #homebar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px; background:var(--bar); }
+header, #homebar { border-bottom:1px solid var(--line); }
 h1 { margin:0 8px 0 0; font-size:17px; font-weight:600; }
-button, .file { min-height:40px; padding:0 14px; border:1px solid var(--line); border-radius:6px; background:#242a31; color:var(--text); font:inherit; cursor:pointer; display:inline-flex; align-items:center; }
+button, .file, select, input[type="number"], input[type="text"] { min-height:38px; padding:0 12px; border:1px solid var(--line); border-radius:6px; background:#242a31; color:var(--text); font:inherit; }
+button, .file, select { cursor:pointer; display:inline-flex; align-items:center; }
 button:hover, .file:hover { border-color:var(--muted); }
 button[aria-pressed="true"] { border-color:var(--amber); color:var(--amber); }
 .file { background:var(--amber); border-color:var(--amber); color:#14171b; font-weight:600; }
+.file.subtle { background:#242a31; border-color:var(--line); color:var(--text); font-weight:400; }
 .file input { position:absolute; width:1px; height:1px; opacity:0; }
+input[type="number"] { width:72px; padding:0 8px; }
+input[type="text"] { width:132px; padding:0 8px; }
 :focus-visible, .file:focus-within { outline:3px solid #7cb8ce; outline-offset:2px; }
 #status { margin:0; padding:6px 12px; color:var(--muted); overflow-wrap:anywhere; }
 #status.error { color:#ffb4a2; }
@@ -29,8 +33,7 @@ button[aria-pressed="true"] { border-color:var(--amber); color:var(--amber); }
 #remark { color:var(--amber); min-height:1.45em; font-weight:600; }
 #choices { display:flex; flex-wrap:wrap; gap:8px; }
 #choices button:first-child:not(.quiet) { border-color:var(--amber); }
-.quiet { border-color:transparent; background:none; color:var(--muted); text-decoration:underline; }
-.quiet { padding-left:0; }
+.quiet { border-color:transparent; background:none; color:var(--muted); text-decoration:underline; padding-left:0; }
 @media (min-width:900px) {
   #case { display:grid; grid-template-columns:minmax(0,68ch) 1fr; column-gap:32px; }
   #case h2, #remark { grid-column:1; }
@@ -43,14 +46,21 @@ canvas { position:absolute; inset:0; width:100%; height:100%; display:block; tou
 .controls label { flex:1 1 180px; display:flex; align-items:center; gap:10px; }
 #time { flex:1; min-width:80px; height:40px; accent-color:var(--amber); }
 #clock { min-width:5.5em; text-align:right; font-variant-numeric:tabular-nums; }
-.group { display:flex; gap:8px; }
+.group { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 .group button { min-width:44px; justify-content:center; }
+#homebar label { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:var(--muted); }
+#eventsPanel { max-height:210px; overflow:auto; border-top:1px solid var(--line); padding:8px 12px; background:#171b20; }
+#eventsPanel h3 { margin:0 0 6px; font-size:12px; letter-spacing:.08em; color:var(--muted); text-transform:uppercase; }
+#eventList { display:flex; flex-direction:column; gap:4px; }
+.evRow { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.evRow button { min-height:30px; padding:2px 8px; font-size:13px; justify-content:flex-start; text-align:left; flex:1 1 280px; }
+.evRow input { min-height:30px; font-size:13px; flex:0 1 190px; }
 details { padding:8px 12px; border-top:1px solid var(--line); }
 summary { cursor:pointer; min-height:28px; }
 pre { overflow:auto; max-height:45vh; margin:8px 0 0; font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--muted); }
 dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:8px 0; }
 dt { font-weight:600; } dd { margin:0; color:var(--muted); }
-body.drop main::after { content:"Drop the recording here"; position:absolute; inset:12px; display:grid; place-items:center; border:2px dashed var(--amber); background:#14171bdd; font-size:20px; }
+body.drop main::after { content:"Drop the recording or room.json here"; position:absolute; inset:12px; display:grid; place-items:center; border:2px dashed var(--amber); background:#14171bdd; font-size:20px; }
 </style>
 </head>
 <body>
@@ -58,25 +68,56 @@ body.drop main::after { content:"Drop the recording here"; position:absolute; in
   <h1>SeeFi</h1>
   <label class="file">Open recording<input id="file" type="file" multiple></label>
   <button id="example" type="button">Example</button>
-  <button id="mystery" type="button">Solve a case</button>
+  <button id="mystery" type="button">Case 001: Movie night</button>
+  <button id="homecase" type="button">Case 002: Front window</button>
   <span class="group" role="group" aria-label="View">
     <button id="flat" type="button" aria-pressed="true">Waterfall</button>
     <button id="land" type="button" aria-pressed="false">3D</button>
+    <button id="homemap" type="button" aria-pressed="false">Home Map</button>
     <button id="mono" type="button" aria-pressed="false">Mono</button>
   </span>
 </header>
+<div id="homebar" hidden>
+  <label>Preset
+    <select id="preset">
+      <option value="0">Ranch Home</option>
+      <option value="1">Apartment</option>
+      <option value="2">Lab Room</option>
+    </select>
+  </label>
+  <label class="file subtle">Upload diagram<input id="diagram" type="file" accept="image/png,image/jpeg,image/webp"></label>
+  <label>Opacity <input id="diagOpacity" type="range" min="0.1" max="1" step="0.05" value="0.55"></label>
+  <label>W(m) <input id="roomW" type="number" min="1.5" max="50" step="0.5" value="8"></label>
+  <label>D(m) <input id="roomD" type="number" min="1.5" max="50" step="0.5" value="6"></label>
+  <button id="applyDims" type="button">Set size</button>
+  <button id="covToggle" type="button" aria-pressed="false">Show coverage</button>
+  <button id="editNodes" type="button" aria-pressed="false">Edit sensors</button>
+  <button id="delNode" type="button">Remove node</button>
+  <input id="zoneName" type="text" placeholder="Zone name" aria-label="Zone name">
+  <button id="addZone" type="button">Add zone</button>
+  <button id="exportRoom" type="button">Export room.json</button>
+</div>
 <p id="status" role="status">Loading…</p>
 <section id="case" aria-label="Case" hidden>
-  <h2>CASE 001: WHO KILLED MOVIE NIGHT?</h2>
+  <h2 id="caseTitle">CASE 001: WHO KILLED MOVIE NIGHT?</h2>
   <div id="story" aria-live="polite" tabindex="-1"></div>
   <p id="remark" role="status"></p>
   <div id="choices"></div>
 </section>
 <main>
-  <canvas id="view" tabindex="0" role="img" aria-label="Radio spectrum over time. The Description section has the same facts as text."></canvas>
+  <canvas id="view" tabindex="0" role="img" aria-label="Radio spectrum or home floorplan view. The Description section has text details."></canvas>
 </main>
+<section id="eventsPanel" hidden>
+  <h3>Activity Log (click an event to jump; notes stay local in this tab)</h3>
+  <div id="eventList"></div>
+</section>
 <div class="controls">
   <button id="play" type="button">Play</button>
+  <select id="speed" aria-label="Playback speed">
+    <option value="1">1×</option>
+    <option value="2">2×</option>
+    <option value="5">5×</option>
+  </select>
   <label>Time <input id="time" type="range" step="50"><output id="clock"></output></label>
   <span class="group" role="group" aria-label="Zoom">
     <button id="out" type="button" aria-label="Zoom out">−</button>
@@ -86,119 +127,203 @@ body.drop main::after { content:"Drop the recording here"; position:absolute; in
 </div>
 <details id="facts"><summary>Description</summary><pre id="text" tabindex="0"></pre></details>
 <details id="help"><summary>Help and privacy</summary>
-  <p>Your recordings stay on this device. This page never sends them anywhere: it is one file with no code for it, and it tells the browser to block every network request.</p>
-  <p>It opens <code>hackrf_sweep</code> and <code>rtl_power</code> CSV files, SigMF recordings (pick <code>.sigmf-meta</code> and <code>.sigmf-data</code> together) and SeeFi recordings (pick <code>.seefi-meta.json</code> and <code>.seefi-bin</code> together).</p>
+  <p>Your recordings and floorplan diagrams stay on this device. This page never sends them anywhere: it is one file with no code for it, and it tells the browser to block every network request.</p>
+  <p>It opens <code>hackrf_sweep</code> and <code>rtl_power</code> CSV files, SigMF recordings (<code>.sigmf-meta</code> + <code>.sigmf-data</code>), SeeFi recordings (<code>.seefi-meta.json</code> + <code>.seefi-bin</code>), and in Home Map mode <code>room.json</code> floorplans plus RTI mesh CSVs (<code>ts_ms,tx_id,rx_id,rssi_dbm</code>).</p>
   <dl>
     <dt>← →</dt><dd>Move along frequency, or turn the 3D view</dd>
     <dt>↑ ↓</dt><dd>Later or earlier, or tilt the 3D view</dd>
     <dt>+ − 0</dt><dd>Zoom in, zoom out, show all</dd>
-    <dt>1 2 M</dt><dd>Waterfall, 3D, monochrome</dd>
+    <dt>1 2 3 M</dt><dd>Waterfall, 3D, Home Map, monochrome</dd>
     <dt>Space</dt><dd>Play or pause</dd>
     <dt>?</dt><dd>This help</dd>
   </dl>
-  <p>Drag to move, scroll or pinch to zoom. SeeFi @VERSION@.</p>
+  <p>Drag to move or reposition sensors, scroll or pinch to zoom. SeeFi @VERSION@.</p>
 </details>
 <script id="program" type="text/plain">@WASM_BASE64@</script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const canvas = $("view"), pen = canvas.getContext("2d");
-let inCase = false, target = null, pressed = null;
-let core, landscape = 0, mono = 0, playing = false, queued = false, last = 0, at = 0, open = false;
+const overlayCanvas = document.createElement("canvas"), overlayPen = overlayCanvas.getContext("2d");
+let core, mode = 0, mono = 0, playing = false, queued = false, last = 0, at = 0, open = false;
+let inCase = false, inHomeCase = false, target = null, pressed = null;
+let homeOpen = false, coverageOn = false, editMode = false, dragNodeId = -1;
+let diagramBitmap = null, diagramOpacity = 0.55;
+let playSpeed = 1;
+const notes = new Map();
 
 function text() {
   return new TextDecoder().decode(new Uint8Array(core.memory.buffer, core.seefi_text(), core.seefi_text_len()));
+}
+function putInputStr(s) {
+  const bytes = new TextEncoder().encode(s);
+  const start = core.seefi_input(bytes.length);
+  new Uint8Array(core.memory.buffer, start, bytes.length).set(bytes);
 }
 function say(message, error) {
   $("status").textContent = message;
   $("status").classList.toggle("error", !!error);
   if (error) $("status").hidden = false;
 }
-/* Run a call into the core. A crash there leaves its state unknown, so ask for a reload. */
 function guard(work) {
   try { return work(); }
   catch (e) {
     open = playing = false;
-    say("SeeFi stopped on this recording. Reload the page to continue. (" + e.message + ")", true);
+    say("SeeFi stopped on this input. Reload the page to continue. (" + e.message + ")", true);
     return 0;
   }
 }
-/* The renderer uses fixed letter sizes. Draw at least 520 pixels wide, so phones show enough. */
 function size() {
   const box = canvas.getBoundingClientRect();
-  const scale = Math.max(1, 520 / box.width);
+  const scale = Math.max(1, 520 / Math.max(1, box.width));
   const w = Math.min(1920, Math.max(320, Math.round(box.width * scale)));
-  return [w, Math.min(1400, Math.max(240, Math.round(w * box.height / box.width)))];
+  return [w, Math.min(1400, Math.max(240, Math.round(w * box.height / Math.max(1, box.width))))];
 }
 function draw() {
   queued = false;
-  if (!open) return;
+  if (!open && mode !== 2) return;
   const [w, h] = size();
   guard(() => {
-    if (!core.seefi_draw(landscape, w, h, mono)) return say(text(), true);
+    if (mode === 2) {
+      if (!homeOpen && !core.seefi_home_open_preset(+$("preset").value)) return say(text(), true);
+      homeOpen = true;
+      core.seefi_home_set_transparent(diagramBitmap ? 1 : 0);
+      if (!core.seefi_home_draw(w, h, mono)) return say(text(), true);
+      canvas.width = w; canvas.height = h;
+      if (diagramBitmap) {
+        pen.fillStyle = "#0b0f16";
+        pen.fillRect(0, 0, w, h);
+        pen.save();
+        pen.globalAlpha = diagramOpacity;
+        const padX = 20, padY = 44, plotW = w - 40, plotH = h - 78;
+        const fit = Math.min(plotW / diagramBitmap.width, plotH / diagramBitmap.height);
+        const dw = diagramBitmap.width * fit, dh = diagramBitmap.height * fit;
+        pen.drawImage(diagramBitmap, padX + (plotW - dw) / 2, padY + (plotH - dh) / 2, dw, dh);
+        pen.restore();
+        overlayCanvas.width = w; overlayCanvas.height = h;
+        overlayPen.putImageData(new ImageData(new Uint8ClampedArray(core.memory.buffer, core.seefi_image(), w * h * 4), w, h), 0, 0);
+        pen.drawImage(overlayCanvas, 0, 0);
+      } else {
+        pen.putImageData(new ImageData(new Uint8ClampedArray(core.memory.buffer, core.seefi_image(), w * h * 4), w, h), 0, 0);
+      }
+      return;
+    }
+    if (!core.seefi_draw(mode === 1 ? 1 : 0, w, h, mono)) return say(text(), true);
     canvas.width = w; canvas.height = h;
     pen.putImageData(new ImageData(new Uint8ClampedArray(core.memory.buffer, core.seefi_image(), w * h * 4), w, h), 0, 0);
   });
 }
 function redraw() { if (!queued) { queued = true; requestAnimationFrame(draw); } }
-
+function startMs() { return mode === 2 ? core.seefi_home_start_ms() : core.seefi_start_ms(); }
+function endMs() { return mode === 2 ? core.seefi_home_end_ms() : core.seefi_end_ms(); }
+function syncSliderBounds() {
+  const s = $("time");
+  s.min = startMs();
+  s.max = endMs();
+}
 function seek(ms) {
-  const start = core.seefi_start_ms(), end = core.seefi_end_ms();
+  const start = startMs(), end = endMs();
   at = Math.min(end, Math.max(start, ms));
   $("time").value = at;
   $("clock").textContent = ((at - start) / 1000).toFixed(1) + " s";
-  core.seefi_seek(at);
+  if (mode === 2) core.seefi_home_seek(at); else core.seefi_seek(at);
   redraw();
 }
 function setPlaying(on) {
-  target = null; // whoever moves the tape last wins
-  playing = on && open;
+  target = null;
+  playing = on && (open || mode === 2);
   $("play").textContent = playing ? "Pause" : "Play";
   if (playing) {
-    if (at >= core.seefi_end_ms()) seek(core.seefi_start_ms());
+    if (at >= endMs()) seek(startMs());
     last = performance.now();
     requestAnimationFrame(tick);
   }
 }
 function tick(now) {
   if (!playing) return;
-  seek(at + now - last);
+  seek(at + (now - last) * playSpeed);
   last = now;
-  if (at >= core.seefi_end_ms()) setPlaying(false); else requestAnimationFrame(tick);
+  if (at >= endMs()) setPlaying(false); else requestAnimationFrame(tick);
+}
+function renderEvents() {
+  if (mode !== 2 || !homeOpen) return;
+  if (!core.seefi_home_events_json()) return;
+  let list = [];
+  try { list = JSON.parse(text()); } catch { list = []; }
+  const host = $("eventList");
+  if (!list.length) {
+    host.replaceChildren(Object.assign(document.createElement("p"), { textContent: "No zone events yet. Load a replay CSV or open Case 002." }));
+    return;
+  }
+  host.replaceChildren(...list.map((ev, idx) => {
+    const row = document.createElement("div");
+    row.className = "evRow";
+    const sec = (ev.ts_ms / 1000).toFixed(1);
+    const jump = Object.assign(document.createElement("button"), {
+      type: "button",
+      textContent: "T+" + sec + "s  " + ev.text,
+      onclick: () => { setPlaying(false); seek(ev.ts_ms); }
+    });
+    const note = Object.assign(document.createElement("input"), {
+      type: "text",
+      placeholder: "Add local note…",
+      value: notes.get(idx + ":" + ev.ts_ms) || "",
+      oninput: e => notes.set(idx + ":" + ev.ts_ms, e.target.value)
+    });
+    row.append(jump, note);
+    return row;
+  }));
 }
 function shown(name) {
   open = true;
-  inCase = false;
+  inCase = inHomeCase = false;
   $("case").hidden = true; $("status").hidden = false;
   setPlaying(false);
   $("text").textContent = text();
-  const slider = $("time");
-  slider.min = core.seefi_start_ms(); slider.max = core.seefi_end_ms();
+  syncSliderBounds();
   say(name);
-  seek(core.seefi_end_ms());
+  seek(endMs());
 }
 function example() {
-  if (guard(() => core.seefi_example())) shown("Example: a synthetic recording, not a measurement. New to this? Solve a case.");
-  else if (open) say(text(), true);
+  if (guard(() => core.seefi_example())) {
+    setMode(0);
+    shown("Example: a synthetic recording, not a measurement. Try Case 001 or Case 002.");
+  } else if (open) say(text(), true);
 }
-/* The case: the core tells the story, this shows it. */
 function mystery() {
   guard(() => {
     if (!core.seefi_case_start()) return say(text(), true);
     const first = text();
     core.seefi_describe();
+    setMode(0);
     shown("Case 001: a staged, synthetic recording.");
-    inCase = true;
+    inCase = true; inHomeCase = false;
+    $("caseTitle").textContent = "CASE 001: WHO KILLED MOVIE NIGHT?";
     $("case").hidden = false; $("status").hidden = true;
-    view(false);
     seek(core.seefi_case_until_ms());
-    scene(first);
+    scene(first, false);
   });
 }
-function scene(told) {
+function homecase() {
+  guard(() => {
+    if (!core.seefi_home_open_case()) return say(text(), true);
+    const first = text();
+    homeOpen = true;
+    setMode(2);
+    inCase = false; inHomeCase = true;
+    $("caseTitle").textContent = "CASE 002: WHO RAN TO THE FRONT WINDOW AT 2:14 PM?";
+    $("case").hidden = false; $("status").hidden = false;
+    say("Case 002: staged synthetic RTI physics. Real hallways are noisier.");
+    syncSliderBounds();
+    renderEvents();
+    seek(core.seefi_home_case_at_ms());
+    scene(first, true);
+  });
+}
+function scene(told, isHome) {
   const [buttons, ...lines] = told.split("\n");
   setPlaying(false);
-  if (!buttons && landscape) view(false); // clues are tapped on the flat picture
+  if (!buttons && !isHome && mode === 1) setMode(0);
   $("story").replaceChildren(...lines.map(line => Object.assign(document.createElement("p"), { textContent: line })));
   $("remark").textContent = "";
   const add = (label, work, quiet) => {
@@ -206,40 +331,61 @@ function scene(told) {
     if (quiet) b.className = "quiet";
     return b;
   };
+  const pressFn = i => isHome ? core.seefi_home_case_press(i) : core.seefi_case_press(i);
+  const giveUpFn = () => isHome ? core.seefi_home_case_give_up() : core.seefi_case_give_up();
   $("choices").replaceChildren(...(buttons
-    ? buttons.split("|").map((label, i) => add(label, () => move_on(() => core.seefi_case_press(i))))
-    : [add("I give up, show me", () => move_on(() => core.seefi_case_give_up()), true)]));
-  target = core.seefi_case_until_ms();
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches || target <= at) { seek(target); target = null; }
-  else { last = performance.now(); requestAnimationFrame(roll); }
+    ? buttons.split("|").map((label, i) => add(label, () => move_on(() => pressFn(i), isHome)))
+    : [add("I give up, show me", () => move_on(giveUpFn, isHome), true)]));
+  if (isHome) {
+    seek(core.seefi_home_case_at_ms());
+  } else {
+    target = core.seefi_case_until_ms();
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches || target <= at) { seek(target); target = null; }
+    else { last = performance.now(); requestAnimationFrame(roll); }
+  }
 }
-/* Run the tape forward to where the scene plays, in about three seconds. */
 function roll(now) {
   if (target === null) return;
   seek(Math.min(target, at + (now - last) * 14));
   last = now;
   if (at < target) requestAnimationFrame(roll); else target = null;
 }
-function move_on(work) {
+function move_on(work, isHome) {
   const result = guard(work);
   if (result === 2) {
     const next = text();
-    if (core.seefi_case_until_ms() < at) seek(core.seefi_case_until_ms());
-    scene(next);
+    if (!isHome && core.seefi_case_until_ms() < at) seek(core.seefi_case_until_ms());
+    scene(next, isHome);
     $("story").focus({ preventScroll: true });
   } else if (result === 1) $("remark").textContent = text();
   redraw();
 }
-
+function setMode(m) {
+  mode = m;
+  $("flat").setAttribute("aria-pressed", m === 0);
+  $("land").setAttribute("aria-pressed", m === 1);
+  $("homemap").setAttribute("aria-pressed", m === 2);
+  $("homebar").hidden = m !== 2;
+  $("eventsPanel").hidden = m !== 2;
+  if (m === 2) {
+    if (!homeOpen) { guard(() => core.seefi_home_open_preset(+$("preset").value)); homeOpen = true; }
+    syncSliderBounds();
+    renderEvents();
+    $("text").textContent = "Home Map mode: upload a floorplan diagram, toggle coverage, place sensors, or replay an RTI mesh CSV.";
+  }
+  redraw();
+}
 async function openFiles(list) {
   const files = [...list];
   if (!files.length || !core) return;
   const total = files.reduce((n, f) => n + f.size, 0);
-  if (total > 1e9) return say("These files hold " + (total / 1e9).toFixed(1) + " GB. The viewer opens up to 1 GB. The desktop app has no such limit.", true);
+  if (total > 1e9) return say("These files hold " + (total / 1e9).toFixed(1) + " GB. The viewer opens up to 1 GB.", true);
   say("Opening " + files.map(f => f.name).join(", ") + "…");
   try {
     const loaded = [];
     for (const f of files) loaded.push([new TextEncoder().encode(f.name), new Uint8Array(await f.arrayBuffer())]);
+    const isHomeInput = files.some(f => f.name.toLowerCase().endsWith(".json") && !f.name.toLowerCase().endsWith(".seefi-meta.json"))
+      || (mode === 2 && files.some(f => f.name.toLowerCase().endsWith(".csv") || f.name.toLowerCase().endsWith(".ndjson")));
     guard(() => {
       for (const [name, bytes] of loaded) {
         const start = core.seefi_input(name.length + bytes.length);
@@ -247,66 +393,158 @@ async function openFiles(list) {
         input.set(name); input.set(bytes, name.length);
         core.seefi_add_file(name.length);
       }
-      if (core.seefi_open()) shown(files.map(f => f.name).join(", "));
+      if (isHomeInput) {
+        if (core.seefi_home_open_files()) {
+          homeOpen = true;
+          inCase = inHomeCase = false;
+          $("case").hidden = true;
+          setMode(2);
+          syncSliderBounds();
+          seek(startMs());
+          renderEvents();
+          say(text());
+        } else say("Could not open home map file: " + text(), true);
+      } else if (core.seefi_open()) shown(files.map(f => f.name).join(", "));
       else say("Could not open it: " + text(), true);
     });
   } catch (e) { say("Could not read the file: " + e.message, true); }
 }
-function view(to3d) {
-  landscape = to3d ? 1 : 0;
-  $("flat").setAttribute("aria-pressed", !to3d);
-  $("land").setAttribute("aria-pressed", !!to3d);
-  redraw();
-}
 function toggleMono() { mono ^= 1; $("mono").setAttribute("aria-pressed", !!mono); redraw(); }
 function zoom(factor, around = 0.5) {
-  if (landscape) core.seefi_orbit(0, 0, factor); else core.seefi_zoom(factor, around);
+  if (mode === 1) core.seefi_orbit(0, 0, factor);
+  else if (mode === 0) core.seefi_zoom(factor, around);
   redraw();
 }
 function move(dx, dy) {
-  if (landscape) { core.seefi_orbit(dx * 90, dy * 60, 1); redraw(); }
-  else { core.seefi_pan(-dx); redraw(); }
+  if (mode === 1) { core.seefi_orbit(dx * 90, dy * 60, 1); redraw(); }
+  else if (mode === 0) { core.seefi_pan(-dx); redraw(); }
 }
 
 $("file").onchange = e => { openFiles(e.target.files); e.target.value = ""; };
 $("example").onclick = example;
 $("mystery").onclick = mystery;
-$("flat").onclick = () => view(false);
-$("land").onclick = () => view(true);
+$("homecase").onclick = homecase;
+$("flat").onclick = () => { inHomeCase = false; setMode(0); };
+$("land").onclick = () => { inHomeCase = false; setMode(1); };
+$("homemap").onclick = () => { inCase = false; setMode(2); };
 $("mono").onclick = toggleMono;
 $("play").onclick = () => setPlaying(!playing);
+$("speed").onchange = e => { playSpeed = +e.target.value || 1; };
 $("time").oninput = e => { setPlaying(false); seek(+e.target.value); };
-$("in").onclick = () => zoom(landscape ? 1 / 1.25 : 0.5);
-$("out").onclick = () => zoom(landscape ? 1.25 : 2);
-$("all").onclick = () => { core.seefi_reset(); redraw(); };
+$("in").onclick = () => zoom(mode === 1 ? 1 / 1.25 : 0.5);
+$("out").onclick = () => zoom(mode === 1 ? 1.25 : 2);
+$("all").onclick = () => { if (mode !== 2) { core.seefi_reset(); redraw(); } };
+
+$("preset").onchange = e => {
+  if (!core) return;
+  inHomeCase = false; $("case").hidden = true;
+  if (guard(() => core.seefi_home_open_preset(+e.target.value))) {
+    homeOpen = true; coverageOn = false;
+    $("covToggle").setAttribute("aria-pressed", false);
+    say("Loaded preset: " + text());
+    syncSliderBounds(); renderEvents(); seek(0);
+  }
+};
+$("diagram").onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  try {
+    diagramBitmap = await createImageBitmap(f);
+    say("Loaded floorplan diagram locally (" + diagramBitmap.width + "×" + diagramBitmap.height + " px).");
+    redraw();
+  } catch (err) { say("Could not decode image: " + err.message, true); }
+};
+$("diagOpacity").oninput = e => { diagramOpacity = +e.target.value; redraw(); };
+$("applyDims").onclick = () => {
+  if (!homeOpen) return;
+  const w = +$("roomW").value, d = +$("roomD").value;
+  if (guard(() => core.seefi_home_set_dims(w, d))) { say("Room size updated to " + w + " × " + d + " m."); redraw(); }
+  else say(text(), true);
+};
+$("covToggle").onclick = () => {
+  coverageOn = !coverageOn;
+  $("covToggle").setAttribute("aria-pressed", coverageOn);
+  say(coverageOn ? "Computing coverage preview…" : "Coverage preview hidden.");
+  setTimeout(() => {
+    if (!guard(() => core.seefi_home_toggle_coverage(coverageOn ? 1 : 0))) return say(text(), true);
+    say(coverageOn ? "Coverage preview: green >=90%, amber >=50%, red blind." : "Coverage preview hidden.");
+    redraw();
+  }, 10);
+};
+$("editNodes").onclick = () => {
+  editMode = !editMode;
+  $("editNodes").setAttribute("aria-pressed", editMode);
+  say(editMode ? "Edit sensors: click empty room to add a node, drag an existing node to move it." : "Sensor edit mode off.");
+};
+$("delNode").onclick = () => {
+  if (guard(() => core.seefi_home_remove_selected_node())) { say(text()); redraw(); }
+  else say(text(), true);
+};
+$("addZone").onclick = () => {
+  const name = $("zoneName").value.trim();
+  if (!name) return say("Enter a zone name first.", true);
+  putInputStr(name + "|-1|-1|1|1|0");
+  if (guard(() => core.seefi_home_add_zone())) {
+    $("zoneName").value = "";
+    say("Added zone '" + name + "' near center (export room.json to adjust bounds).");
+    redraw();
+  } else say(text(), true);
+};
+$("exportRoom").onclick = () => {
+  if (!guard(() => core.seefi_home_export_json())) return say(text(), true);
+  const blob = new Blob([text()], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = "room.json"; a.click();
+  URL.revokeObjectURL(url);
+  say("Exported room.json locally.");
+};
 
 addEventListener("keydown", e => {
   if (!core || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (inCase && e.key === " ") return;
+  if (e.target.closest("input[type='text'], input[type='number'], select")) return;
+  if ((inCase || inHomeCase) && e.key === " ") return;
   const inControl = e.target.closest("button, input, summary, pre");
   if (inControl && (e.key === " " || e.key.startsWith("Arrow"))) return;
   const step = 500;
   const keys = {
-    "ArrowLeft": () => move(landscape ? -0.06 : 0.1, 0), "ArrowRight": () => move(landscape ? 0.06 : -0.1, 0),
-    "ArrowUp": () => landscape ? move(0, 0.06) : seek(at + step), "ArrowDown": () => landscape ? move(0, -0.06) : seek(at - step),
+    "ArrowLeft": () => move(mode === 1 ? -0.06 : 0.1, 0), "ArrowRight": () => move(mode === 1 ? 0.06 : -0.1, 0),
+    "ArrowUp": () => mode === 1 ? move(0, 0.06) : seek(at + step), "ArrowDown": () => mode === 1 ? move(0, -0.06) : seek(at - step),
     "+": () => $("in").onclick(), "=": () => $("in").onclick(), "-": () => $("out").onclick(), "0": () => $("all").onclick(),
-    "1": () => view(false), "2": () => view(true), "m": toggleMono, "M": toggleMono,
+    "1": () => setMode(0), "2": () => setMode(1), "3": () => setMode(2), "m": toggleMono, "M": toggleMono,
     " ": () => setPlaying(!playing), "?": () => { $("help").open = !$("help").open; $("help").scrollIntoView(); },
   };
   if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
 });
 
 const fingers = new Map();
-const share = x => { const b = canvas.getBoundingClientRect(); return (x - b.left) / b.width; };
-/* The flat picture has a 68 pixel scale on the left and 76 pixels of margin on the right. */
+const share = x => { const b = canvas.getBoundingClientRect(); return (x - b.left) / Math.max(1, b.width); };
+const shareY = y => { const b = canvas.getBoundingClientRect(); return (y - b.top) / Math.max(1, b.height); };
 const plot = () => canvas.width - 144;
 const across = x => Math.min(1, Math.max(0, (share(x) * canvas.width - 68) / plot()));
-canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]); pressed = fingers.size === 1 ? [e.clientX, e.clientY] : null; };
+canvas.onpointerdown = e => {
+  canvas.setPointerCapture(e.pointerId);
+  fingers.set(e.pointerId, [e.clientX, e.clientY]);
+  pressed = fingers.size === 1 ? [e.clientX, e.clientY] : null;
+  if (mode === 2 && editMode && core) {
+    const px = share(e.clientX) * canvas.width, py = shareY(e.clientY) * canvas.height;
+    dragNodeId = core.seefi_home_hit_node_px(px, py, canvas.width, canvas.height);
+    redraw();
+  }
+};
 canvas.onpointermove = e => {
   if (!core) return;
   const was = fingers.get(e.pointerId), box = canvas.getBoundingClientRect();
+  if (mode === 2 && editMode && dragNodeId >= 0 && was) {
+    const px = share(e.clientX) * canvas.width, py = shareY(e.clientY) * canvas.height;
+    core.seefi_home_move_node_px(dragNodeId, px, py, canvas.width, canvas.height);
+    fingers.set(e.pointerId, [e.clientX, e.clientY]);
+    redraw();
+    return;
+  }
   if (!was) {
-    if (e.pointerType === "mouse" && !landscape) { core.seefi_cursor(share(e.clientX) * canvas.width, canvas.width); redraw(); }
+    if (e.pointerType === "mouse" && mode === 0) { core.seefi_cursor(share(e.clientX) * canvas.width, canvas.width); redraw(); }
     return;
   }
   const now = [e.clientX, e.clientY];
@@ -314,18 +552,30 @@ canvas.onpointermove = e => {
     const other = [...fingers].find(([id]) => id !== e.pointerId)[1];
     const gap = p => Math.max(20, Math.hypot(p[0] - other[0], p[1] - other[1]));
     zoom(gap(was) / gap(now), across((now[0] + other[0]) / 2));
-  } else move((now[0] - was[0]) / box.width * (landscape ? 1 : canvas.width / plot()), (now[1] - was[1]) / box.height);
+  } else move((now[0] - was[0]) / box.width * (mode === 1 ? 1 : canvas.width / plot()), (now[1] - was[1]) / box.height);
   fingers.set(e.pointerId, now);
 };
 canvas.onpointerup = e => {
   fingers.delete(e.pointerId);
-  if (!inCase || !pressed || target !== null || Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) > 8) return;
-  if (landscape) { view(false); $("remark").textContent = "Clues are on the flat picture. Here it is."; return; }
-  const box = canvas.getBoundingClientRect();
-  move_on(() => core.seefi_case_tap(share(e.clientX) * canvas.width, (e.clientY - box.top) / box.height * canvas.height, canvas.width, canvas.height));
+  const wasDrag = dragNodeId >= 0;
+  dragNodeId = -1;
+  if (!pressed || Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) > 8) return;
+  const px = share(e.clientX) * canvas.width, py = shareY(e.clientY) * canvas.height;
+  if (mode === 2 && editMode && !wasDrag) {
+    if (guard(() => core.seefi_home_add_node_px(px, py, canvas.width, canvas.height))) { say(text()); redraw(); }
+    else say(text(), true);
+    return;
+  }
+  if (mode === 2 && inHomeCase) {
+    move_on(() => core.seefi_home_case_tap(px, py, canvas.width, canvas.height), true);
+    return;
+  }
+  if (!inCase || target !== null) return;
+  if (mode === 1) { setMode(0); $("remark").textContent = "Clues are on the flat picture. Here it is."; return; }
+  move_on(() => core.seefi_case_tap(px, py, canvas.width, canvas.height), false);
 };
-canvas.onpointercancel = e => fingers.delete(e.pointerId);
-canvas.onpointerleave = () => { if (core && !fingers.size) { core.seefi_cursor(-1, canvas.width); redraw(); } };
+canvas.onpointercancel = e => { fingers.delete(e.pointerId); dragNodeId = -1; };
+canvas.onpointerleave = () => { if (core && !fingers.size && mode === 0) { core.seefi_cursor(-1, canvas.width); redraw(); } };
 canvas.addEventListener("wheel", e => { e.preventDefault(); if (core) zoom(Math.exp(Math.sign(e.deltaY) * 0.2), across(e.clientX)); }, { passive: false });
 
 let dragging = 0;

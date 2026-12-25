@@ -12,6 +12,7 @@
 
 pub mod array_phase;
 pub mod case_file;
+pub mod case_home;
 pub mod csi;
 pub mod csi_bench;
 pub mod csi_detectors;
@@ -29,6 +30,7 @@ pub mod fresnel;
 pub mod hackrf_bench;
 pub mod hackrf_sweep;
 pub mod holography;
+pub mod home_map;
 pub mod home_test;
 mod json;
 pub mod kraken_doa;
@@ -63,6 +65,7 @@ pub mod spectrum;
 pub mod summary;
 pub mod tracker;
 pub mod units;
+pub mod wifi_advice;
 pub mod wifi_scan;
 
 /// Semantic version of the `seefi-core` epistemic data schema.

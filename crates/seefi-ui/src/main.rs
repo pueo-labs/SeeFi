@@ -34,6 +34,7 @@ use seefi_core::holography::{
     AxialFocusSlice, HologramReconstruction, PlanarHologram, reconstruct_asm_2d,
     run_canonical_holography,
 };
+use seefi_core::home_map::{HomeFloorplan, HomeMapRenderConfig, HomePreset, render_home_map};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveEvent, LiveSessionOptions, LiveSweepSession};
 use seefi_core::localize::{EmitterLocalizationFrame, run_canonical_localization};
 use seefi_core::palette::PaletteKind;
@@ -234,6 +235,8 @@ struct InstrumentApp {
     rti_replay_paused: Arc<AtomicBool>,
     rti_replay_speed: Arc<AtomicU32>,
     rti_replay_stop: Arc<AtomicBool>,
+    rti_2d_view: bool,
+    rti_floorplan: HomeFloorplan,
     live_wifi_rx: Option<Receiver<WifiScanEvent>>,
     live_wifi_band: WifiBand,
     live_wifi_events: Vec<WifiScanEvent>,
@@ -313,6 +316,8 @@ impl InstrumentApp {
             rti_replay_paused: Arc::new(AtomicBool::new(false)),
             rti_replay_speed: Arc::new(AtomicU32::new(1)),
             rti_replay_stop: Arc::new(AtomicBool::new(false)),
+            rti_2d_view: false,
+            rti_floorplan: HomePreset::LabRoom.floorplan(),
             live_wifi_rx: None,
             live_wifi_band: WifiBand::Band24Ghz,
             live_wifi_events: Vec::new(),
@@ -379,6 +384,8 @@ impl InstrumentApp {
             rti_replay_paused: Arc::new(AtomicBool::new(false)),
             rti_replay_speed: Arc::new(AtomicU32::new(1)),
             rti_replay_stop: Arc::new(AtomicBool::new(false)),
+            rti_2d_view: false,
+            rti_floorplan: HomePreset::LabRoom.floorplan(),
             live_wifi_rx: None,
             live_wifi_band: WifiBand::Band24Ghz,
             live_wifi_events: Vec::new(),
@@ -709,6 +716,26 @@ impl InstrumentApp {
                                 .map_err(|e| e.to_string())?
                         }
                     };
+                    if self.rti_2d_view {
+                        return render_home_map(
+                            &self.rti_floorplan,
+                            HomeMapRenderConfig {
+                                width: w,
+                                height: h,
+                                palette,
+                                source,
+                                at_ms: recon.log_ts_ms,
+                                recon: Some(&recon),
+                                coverage: None,
+                                tracks: &[],
+                                offline_node_ids: &[],
+                                total_links: solver.links.len(),
+                                transparent_room_bg: false,
+                                selected_node_id: None,
+                            },
+                        )
+                        .map_err(|e| e.to_string());
+                    }
                     return render_rti_3d(
                         solver,
                         &recon,
@@ -743,6 +770,26 @@ impl InstrumentApp {
                     .as_ref()
                     .ok_or_else(|| "RTI cache unavailable".to_owned())?
                     .1;
+                if self.rti_2d_view {
+                    return render_home_map(
+                        &self.rti_floorplan,
+                        HomeMapRenderConfig {
+                            width: w,
+                            height: h,
+                            palette,
+                            source: SourceKind::Synthetic,
+                            at_ms: Some((self.anim_time_sec * 1_000.0) as u64),
+                            recon: Some(recon),
+                            coverage: None,
+                            tracks: &[],
+                            offline_node_ids: &[],
+                            total_links: solver.links.len(),
+                            transparent_room_bg: false,
+                            selected_node_id: None,
+                        },
+                    )
+                    .map_err(|e| e.to_string());
+                }
                 render_rti_3d(
                     solver,
                     recon,
@@ -1362,6 +1409,18 @@ impl ApplicationHandler for InstrumentApp {
                                 needs_redraw = false;
                             }
                         }
+                        "v" | "V" => {
+                            if self.mode == ViewMode::Rti3D {
+                                self.rti_2d_view = !self.rti_2d_view;
+                                self.show_toast(if self.rti_2d_view {
+                                    "MODE 3: 2D HOME FLOORPLAN"
+                                } else {
+                                    "MODE 3: 3D THROUGH-WALL RTI"
+                                });
+                            } else {
+                                needs_redraw = false;
+                            }
+                        }
                         "+" | "=" => self.zoom(true),
                         "-" | "_" => self.zoom(false),
                         "[" => {
@@ -1844,6 +1903,7 @@ fn main() -> ExitCode {
                 .map_or("-", String::as_str)
                 .to_owned();
             let flags = &args[1..];
+            let mut loaded_floorplan = HomePreset::LabRoom.floorplan();
             let solver = if let Some(room_path) = parse_flag_value(flags, "--room") {
                 let text = match fs::read_to_string(room_path) {
                     Ok(t) => t,
@@ -1852,6 +1912,9 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
+                if let Ok(fp) = seefi_core::home_map::parse_home_floorplan_json(&text) {
+                    loaded_floorplan = fp;
+                }
                 match parse_room_topology_json(&text).and_then(|topo| {
                     RtiSolver::build(topo.room, topo.nodes, 36, 30, 0.14, 0.85, 0.22)
                 }) {
@@ -1981,6 +2044,7 @@ fn main() -> ExitCode {
                 }
             };
             app.rti_solver = Some(solver);
+            app.rti_floorplan = loaded_floorplan;
             app.live_rti = Some(source);
             app.live_rti_rx = Some(rx);
             app.rti_replay_paused = replay_paused;

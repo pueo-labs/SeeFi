@@ -86,6 +86,20 @@ pub fn plan_layout(
     nodes: &[RtiNode],
     noise_db: f32,
 ) -> Result<LayoutPlan, CoreError> {
+    plan_layout_with_draws(room, nodes, noise_db, DRAWS)
+}
+
+/// Predict coverage using a caller-selected number of Monte Carlo draws per cell.
+///
+/// Interactive callers (such as the offline browser viewer) may use fewer draws (e.g., `10`–`12`)
+/// for responsive previews; [`plan_layout`] uses the full `40` draws.
+pub fn plan_layout_with_draws(
+    room: RtiRoomGeometry,
+    nodes: &[RtiNode],
+    noise_db: f32,
+    draws: usize,
+) -> Result<LayoutPlan, CoreError> {
+    let draws = draws.clamp(1, 200);
     if !noise_db.is_finite() || noise_db <= 0.0 {
         return Err(CoreError::Format("noise must be above 0 dB".to_owned()));
     }
@@ -111,7 +125,7 @@ pub fn plan_layout(
         // The same random numbers for every layout make two plans comparable.
         let mut normal = Normal(0x1A70_0000 + i as u64);
         let mut hits = 0u32;
-        for _ in 0..DRAWS {
+        for _ in 0..draws {
             let reading: Vec<f32> = loss
                 .iter()
                 .zip(&noise)
@@ -123,7 +137,7 @@ pub fn plan_layout(
             hits +=
                 u32::from(spot.is_some_and(|(x, y)| (x - person.0).hypot(y - person.1) <= FOUND_M));
         }
-        found.push(hits as f32 / DRAWS as f32);
+        found.push(hits as f32 / draws as f32);
     }
     Ok(LayoutPlan {
         room,

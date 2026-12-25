@@ -1735,6 +1735,7 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
     fb.hline(x + 16, x + card_w - 16, y + 36, border_col);
 
     let mode_note = match mode_index {
+        2 => "Mode 3: [V] 2D floorplan  ·  [X] replay speed (1x/2x/5x/10x)",
         5 => "Sweep 3D Wi-Fi Holography ASM focus depth R (1.10 - 2.90 m)",
         6 => "Mode 7: [C] cycle CAF (PRE-ECA/ECA/CLEAN) · [F] cycle fixture",
         _ => "Shift 2D display scale bounds +/- 5 dB · [B] live Wi-Fi band",

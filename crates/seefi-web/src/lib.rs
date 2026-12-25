@@ -5,15 +5,24 @@
 //! the network or the disk: the page hands over the bytes of files the user picked.
 
 use seefi_core::case_file::Case;
+use seefi_core::case_home::HomeCase;
 use seefi_core::error::CoreError;
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
+use seefi_core::home_map::{
+    ActivityTimeline, HomeFloorplan, HomeMapRenderConfig, HomePreset, HomeZone,
+    extract_activity_timeline, parse_home_floorplan_json, render_home_map_rgba,
+};
+use seefi_core::layout::{LayoutPlan, plan_layout_with_draws};
 use seefi_core::palette::PaletteKind;
+use seefi_core::provenance::SourceKind;
 use seefi_core::render::{
     FrameBuffer, RenderConfig, ScaleBounds, plot_x_bounds, render_instrument, waterfall_y_bounds,
 };
 use seefi_core::render3d::OrbitCamera;
 use seefi_core::replay::decode_paired_replay;
+use seefi_core::rti::{RtiNode, RtiReconstruction, RtiSolver};
+use seefi_core::rti_ingest::{RtiMeshTracker, for_each_rti_packet};
 use seefi_core::rtl_power::import_rtl_power_csv;
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d_with};
 use seefi_core::sigmf::{SigmfConfig, import_sigmf};
@@ -302,13 +311,362 @@ impl Viewer {
     }
 }
 
+/// Interactive home floorplan, RTI replay, coverage preview, and Case 002 session.
+pub struct HomeSession {
+    /// Active floorplan topology (room dimensions, nodes, walls, zones).
+    pub floorplan: HomeFloorplan,
+    /// Provenance badge of the loaded frames.
+    pub source: SourceKind,
+    /// Timestamped RTI reconstructions, if a scenario or mesh CSV is loaded.
+    pub frames: Vec<RtiReconstruction>,
+    /// Offline node IDs aligned with `frames`.
+    pub offline_nodes: Vec<Vec<usize>>,
+    /// Extracted zone activity timeline & breadcrumb trails.
+    pub activity: ActivityTimeline,
+    /// Total links in the full mesh.
+    pub total_links: usize,
+    /// Cached coverage preview (`plan_layout_with_draws`).
+    pub coverage: Option<LayoutPlan>,
+    /// Whether the coverage overlay is visible.
+    pub show_coverage: bool,
+    /// Current playback timestamp (milliseconds).
+    pub at_ms: u64,
+    /// Start/end timestamp span (milliseconds).
+    pub span_ms: (u64, u64),
+    /// Leave the room interior transparent so an uploaded diagram shows through.
+    pub transparent_bg: bool,
+    /// Currently selected node ID in edit mode.
+    pub selected_node_id: Option<usize>,
+    /// Optional Case 002 state machine.
+    pub case: Option<HomeCase>,
+}
+
+impl HomeSession {
+    /// Open a built-in starter floorplan preset.
+    #[must_use]
+    pub fn from_preset(preset: HomePreset) -> Self {
+        let floorplan = preset.floorplan();
+        let total_links = floorplan.nodes.len() * floorplan.nodes.len().saturating_sub(1) / 2;
+        Self {
+            floorplan,
+            source: SourceKind::Synthetic,
+            frames: Vec::new(),
+            offline_nodes: Vec::new(),
+            activity: ActivityTimeline::default(),
+            total_links,
+            coverage: None,
+            show_coverage: false,
+            at_ms: 0,
+            span_ms: (0, 1_000),
+            transparent_bg: false,
+            selected_node_id: None,
+            case: None,
+        }
+    }
+
+    /// Open Case 002 ("Who ran to the front window at 2:14 PM?").
+    pub fn open_case() -> Result<Self, CoreError> {
+        let case = HomeCase::open()?;
+        let sc = &case.scenario;
+        let first_ms = sc.frames.first().and_then(|f| f.log_ts_ms).unwrap_or(0);
+        let last_ms = sc
+            .frames
+            .last()
+            .and_then(|f| f.log_ts_ms)
+            .unwrap_or(48_000)
+            .max(first_ms + 1_000);
+        Ok(Self {
+            floorplan: sc.floorplan.clone(),
+            source: SourceKind::Synthetic,
+            frames: sc.frames.clone(),
+            offline_nodes: sc.offline_nodes.clone(),
+            activity: sc.activity.clone(),
+            total_links: sc.total_links,
+            coverage: None,
+            show_coverage: false,
+            at_ms: case.scene().at_ms,
+            span_ms: (first_ms, last_ms),
+            transparent_bg: false,
+            selected_node_id: None,
+            case: Some(case),
+        })
+    }
+
+    /// Load a user `room.json` floorplan and/or RTI mesh CSV (`ts_ms,tx,rx,rssi`).
+    pub fn open_files(&mut self, files: &[PickedFile]) -> Result<String, CoreError> {
+        let mut msg_parts = Vec::new();
+        for f in files {
+            let lower = f.name.to_ascii_lowercase();
+            let text = std::str::from_utf8(&f.bytes)
+                .map_err(|_| CoreError::Format(format!("{} is not valid UTF-8 text", f.name)))?;
+            if lower.ends_with(".json") {
+                let fp = parse_home_floorplan_json(text)?;
+                self.total_links = fp.nodes.len() * fp.nodes.len().saturating_sub(1) / 2;
+                self.floorplan = fp;
+                self.coverage = None;
+                self.case = None;
+                msg_parts.push(format!("loaded floorplan '{}'", self.floorplan.name));
+            }
+        }
+        for f in files {
+            let lower = f.name.to_ascii_lowercase();
+            if lower.ends_with(".csv") || lower.ends_with(".ndjson") || lower.ends_with(".log") {
+                let solver = RtiSolver::build(
+                    self.floorplan.room,
+                    self.floorplan.nodes.clone(),
+                    36,
+                    30,
+                    0.14,
+                    0.85,
+                    0.22,
+                )?;
+                let total_links = solver.links.len().max(1);
+                let mut tracker = RtiMeshTracker::new(solver, 5, 2_500);
+                let mut frames = Vec::new();
+                let mut since = 0usize;
+                for_each_rti_packet(std::io::Cursor::new(&f.bytes), |pkt| {
+                    if tracker.push_packet(pkt).is_some() {
+                        since += 1;
+                        if tracker.is_calibrated()
+                            && since >= total_links
+                            && let Some(recon) = tracker.reconstruct_now(SourceKind::Replay)?
+                        {
+                            frames.push(recon);
+                            since = 0;
+                        }
+                    }
+                    Ok(true)
+                })?;
+                if tracker.is_calibrated()
+                    && (since > 0 || frames.is_empty())
+                    && let Some(recon) = tracker.reconstruct_now(SourceKind::Replay)?
+                {
+                    frames.push(recon);
+                }
+                if frames.is_empty() {
+                    return Err(CoreError::Format(format!(
+                        "{} did not contain enough RTI packets to calibrate this floorplan",
+                        f.name
+                    )));
+                }
+                let first_ms = frames.first().and_then(|r| r.log_ts_ms).unwrap_or(0);
+                let last_ms = frames
+                    .last()
+                    .and_then(|r| r.log_ts_ms)
+                    .unwrap_or(first_ms + 1_000)
+                    .max(first_ms + 1_000);
+                self.offline_nodes = vec![Vec::new(); frames.len()];
+                self.activity = extract_activity_timeline(&self.floorplan, &frames, total_links);
+                self.frames = frames;
+                self.total_links = total_links;
+                self.source = SourceKind::Replay;
+                self.span_ms = (first_ms, last_ms);
+                self.at_ms = first_ms;
+                self.case = None;
+                msg_parts.push(format!(
+                    "replayed {} frames from {}",
+                    self.frames.len(),
+                    f.name
+                ));
+            }
+        }
+        if msg_parts.is_empty() {
+            return Err(CoreError::Format(
+                "pick a room.json floorplan and/or an RTI mesh CSV".to_owned(),
+            ));
+        }
+        Ok(msg_parts.join("; "))
+    }
+
+    fn invalidate_layout(&mut self) {
+        self.coverage = None;
+        self.total_links =
+            self.floorplan.nodes.len() * self.floorplan.nodes.len().saturating_sub(1) / 2;
+    }
+
+    /// Recompute coverage overlay if enabled and stale.
+    pub fn ensure_coverage(&mut self) -> Result<(), CoreError> {
+        if self.show_coverage && self.coverage.is_none() && self.floorplan.nodes.len() >= 4 {
+            // Use 8 Monte Carlo draws per cell for responsive WASM preview.
+            let plan = plan_layout_with_draws(self.floorplan.room, &self.floorplan.nodes, 0.5, 8)?;
+            self.coverage = Some(plan);
+        }
+        Ok(())
+    }
+
+    /// Set room width and depth in meters, clamping nodes inside bounds.
+    pub fn set_dims(&mut self, width_m: f32, depth_m: f32) -> Result<(), CoreError> {
+        if !width_m.is_finite()
+            || !depth_m.is_finite()
+            || !(1.5..=50.0).contains(&width_m)
+            || !(1.5..=50.0).contains(&depth_m)
+        {
+            return Err(CoreError::Format(
+                "room width and depth must be between 1.5 and 50 m".to_owned(),
+            ));
+        }
+        self.floorplan.room.width_m = width_m;
+        self.floorplan.room.depth_m = depth_m;
+        let (hx, hy) = (width_m * 0.5, depth_m * 0.5);
+        for n in &mut self.floorplan.nodes {
+            n.x_m = n.x_m.clamp(-hx, hx);
+            n.y_m = n.y_m.clamp(-hy, hy);
+        }
+        self.invalidate_layout();
+        Ok(())
+    }
+
+    /// Add a sensor node at `(x_m, y_m)`. Returns its assigned ID.
+    pub fn add_node(&mut self, x_m: f32, y_m: f32) -> Result<usize, CoreError> {
+        if self.floorplan.nodes.len() >= 32 {
+            return Err(CoreError::Format(
+                "a floorplan can have at most 32 nodes".to_owned(),
+            ));
+        }
+        let hx = self.floorplan.room.width_m * 0.5;
+        let hy = self.floorplan.room.depth_m * 0.5;
+        let id = self
+            .floorplan
+            .nodes
+            .iter()
+            .map(|n| n.id + 1)
+            .max()
+            .unwrap_or(0);
+        self.floorplan.nodes.push(RtiNode {
+            id,
+            x_m: x_m.clamp(-hx, hx),
+            y_m: y_m.clamp(-hy, hy),
+            z_m: self.floorplan.room.sensor_z_m,
+        });
+        self.selected_node_id = Some(id);
+        self.invalidate_layout();
+        Ok(id)
+    }
+
+    /// Move an existing sensor node.
+    pub fn move_node(&mut self, id: usize, x_m: f32, y_m: f32) {
+        let hx = self.floorplan.room.width_m * 0.5;
+        let hy = self.floorplan.room.depth_m * 0.5;
+        if let Some(n) = self.floorplan.nodes.iter_mut().find(|n| n.id == id) {
+            n.x_m = x_m.clamp(-hx, hx);
+            n.y_m = y_m.clamp(-hy, hy);
+            self.invalidate_layout();
+        }
+    }
+
+    /// Remove a sensor node (keeps at least 4 nodes required for RTI).
+    pub fn remove_node(&mut self, id: usize) -> Result<(), CoreError> {
+        if self.floorplan.nodes.len() <= 4 {
+            return Err(CoreError::Format(
+                "RTI requires at least 4 nodes".to_owned(),
+            ));
+        }
+        self.floorplan.nodes.retain(|n| n.id != id);
+        if self.selected_node_id == Some(id) {
+            self.selected_node_id = None;
+        }
+        self.invalidate_layout();
+        Ok(())
+    }
+
+    /// Add a named rectangular zone.
+    pub fn add_zone(
+        &mut self,
+        name: String,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        outside_ring: bool,
+    ) -> Result<(), CoreError> {
+        if self.floorplan.zones.len() >= 32 {
+            return Err(CoreError::Format(
+                "a floorplan can have at most 32 zones".to_owned(),
+            ));
+        }
+        let clean: String = name.trim().chars().take(36).collect();
+        if clean.is_empty() {
+            return Err(CoreError::Format("zone name cannot be empty".to_owned()));
+        }
+        self.floorplan.zones.push(HomeZone {
+            name: clean,
+            x_min: x0.min(x1),
+            y_min: y0.min(y1),
+            x_max: x0.max(x1),
+            y_max: y0.max(y1),
+            outside_ring,
+        });
+        Ok(())
+    }
+
+    /// Find the closest node ID within `0.45 m` of `(x_m, y_m)`.
+    #[must_use]
+    pub fn hit_node(&self, x_m: f32, y_m: f32) -> Option<usize> {
+        self.floorplan
+            .nodes
+            .iter()
+            .filter(|n| (n.x_m - x_m).hypot(n.y_m - y_m) <= 0.45)
+            .min_by(|a, b| {
+                let da = (a.x_m - x_m).hypot(a.y_m - y_m);
+                let db = (b.x_m - x_m).hypot(b.y_m - y_m);
+                da.total_cmp(&db)
+            })
+            .map(|n| n.id)
+    }
+
+    /// Draw the Home Map into an RGBA buffer.
+    pub fn draw_rgba(&mut self, width: u32, height: u32, mono: bool) -> Result<Vec<u8>, CoreError> {
+        self.ensure_coverage()?;
+        let frame_idx = self
+            .frames
+            .iter()
+            .enumerate()
+            .rfind(|(i, f)| f.log_ts_ms.unwrap_or((*i as u64) * 500) <= self.at_ms)
+            .map(|(i, _)| i)
+            .or_else(|| (!self.frames.is_empty()).then_some(0));
+        let recon = frame_idx.and_then(|i| self.frames.get(i));
+        let offline = frame_idx
+            .and_then(|i| self.offline_nodes.get(i))
+            .map_or(&[][..], Vec::as_slice);
+        render_home_map_rgba(
+            &self.floorplan,
+            HomeMapRenderConfig {
+                width,
+                height,
+                palette: if mono {
+                    PaletteKind::Mono
+                } else {
+                    PaletteKind::RadioLight
+                },
+                source: self.source,
+                at_ms: (!self.frames.is_empty()).then_some(self.at_ms),
+                recon,
+                coverage: if self.show_coverage {
+                    self.coverage.as_ref()
+                } else {
+                    None
+                },
+                tracks: &self.activity.tracks,
+                offline_node_ids: offline,
+                total_links: self.total_links,
+                transparent_room_bg: self.transparent_bg,
+                selected_node_id: self.selected_node_id,
+            },
+        )
+    }
+}
+
 /// Functions the page calls. State lives in one thread-local, because a page has one thread.
 #[allow(unsafe_code)]
 pub mod exports {
-    use super::{PickedFile, View, Viewer};
+    use super::{HomeSession, PickedFile, View, Viewer};
     use seefi_core::case_file::Case;
+    use seefi_core::case_home::HomeCase;
     use seefi_core::error::CoreError;
     use seefi_core::fixture::generate_canonical_v1;
+    use seefi_core::home_map::{
+        HomePreset, activity_events_to_json, home_floorplan_to_json, home_map_plot_bounds,
+    };
     use seefi_core::render::{RenderConfig, render_instrument};
     use seefi_core::sha256::sha256_hex;
     use std::cell::RefCell;
@@ -319,6 +677,7 @@ pub mod exports {
         files: Vec<PickedFile>,
         viewer: Option<Viewer>,
         case: Option<Case>,
+        home: Option<HomeSession>,
         /// Last text result: a description, a digest or an error.
         text: String,
         rgba: Vec<u8>,
@@ -576,6 +935,273 @@ pub mod exports {
         if yaw.is_finite() && pitch.is_finite() && distance.is_finite() {
             change(|v| v.orbit(yaw, pitch, distance));
         }
+    }
+
+    fn home(p: &mut Page) -> Result<&mut HomeSession, CoreError> {
+        p.home
+            .as_mut()
+            .ok_or_else(|| CoreError::Format("no home floorplan is open".to_owned()))
+    }
+
+    fn home_told(case: &HomeCase) -> String {
+        let sc = case.scene();
+        format!("{}\n{}", sc.buttons.join("|"), sc.text)
+    }
+
+    fn home_play(f: impl FnOnce(&mut HomeCase) -> Option<&'static str>) -> u32 {
+        PAGE.with_borrow_mut(|p| {
+            let Some(sess) = p.home.as_mut() else {
+                return 0;
+            };
+            let Some(case) = sess.case.as_mut() else {
+                return 0;
+            };
+            let remark = f(case);
+            let next_ms = case.scene().at_ms;
+            let text = remark.map_or_else(|| home_told(case), str::to_owned);
+            if remark.is_none() {
+                sess.at_ms = next_ms;
+            }
+            p.text = text;
+            2 - u32::from(remark.is_some())
+        })
+    }
+
+    /// Open a starter home preset (`0`=RanchHome, `1`=Apartment, `2`=LabRoom).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_open_preset(preset_idx: u32) -> u32 {
+        run(|p| {
+            let preset = match preset_idx {
+                1 => HomePreset::Apartment,
+                2 => HomePreset::LabRoom,
+                _ => HomePreset::RanchHome,
+            };
+            let sess = HomeSession::from_preset(preset);
+            let name = sess.floorplan.name.clone();
+            p.home = Some(sess);
+            Ok(name)
+        })
+    }
+
+    /// Open Case 002 ("Who ran to the front window at 2:14 PM?").
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_open_case() -> u32 {
+        run(|p| {
+            let sess = HomeSession::open_case()?;
+            let text = sess.case.as_ref().map_or_else(String::new, home_told);
+            p.home = Some(sess);
+            Ok(text)
+        })
+    }
+
+    /// Open floorplan JSON and/or RTI mesh CSV added with `seefi_add_file`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_open_files() -> u32 {
+        run(|p| {
+            let files = std::mem::take(&mut p.files);
+            if p.home.is_none() {
+                p.home = Some(HomeSession::from_preset(HomePreset::RanchHome));
+            }
+            home(p)?.open_files(&files)
+        })
+    }
+
+    /// Render the Home Map into the RGBA image buffer.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_draw(width: u32, height: u32, mono: u32) -> u32 {
+        run(|p| {
+            let rgba = home(p)?.draw_rgba(width, height, mono != 0)?;
+            p.rgba = rgba;
+            Ok(String::new())
+        })
+    }
+
+    /// Seek the Home Map playback clock (milliseconds).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_seek(ms: f64) {
+        PAGE.with_borrow_mut(|p| {
+            if let Some(h) = p.home.as_mut() {
+                h.at_ms = (ms.max(0.0) as u64).clamp(h.span_ms.0, h.span_ms.1);
+            }
+        });
+    }
+
+    /// Home Map recording start time (ms).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_start_ms() -> f64 {
+        PAGE.with_borrow(|p| p.home.as_ref().map_or(0.0, |h| h.span_ms.0 as f64))
+    }
+
+    /// Home Map recording end time (ms).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_end_ms() -> f64 {
+        PAGE.with_borrow(|p| p.home.as_ref().map_or(1_000.0, |h| h.span_ms.1 as f64))
+    }
+
+    /// Timestamp of the current Case 002 scene (ms).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_case_at_ms() -> f64 {
+        PAGE.with_borrow(|p| {
+            p.home
+                .as_ref()
+                .and_then(|h| h.case.as_ref())
+                .map_or(0.0, |c| c.scene().at_ms as f64)
+        })
+    }
+
+    /// Set whether the room interior stays transparent over an uploaded floorplan diagram.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_set_transparent(on: u32) {
+        PAGE.with_borrow_mut(|p| {
+            if let Some(h) = p.home.as_mut() {
+                h.transparent_bg = on != 0;
+            }
+        });
+    }
+
+    /// Toggle coverage preview overlay (returns 1 if enabled after toggle).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_toggle_coverage(on: u32) -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            h.show_coverage = on != 0;
+            h.ensure_coverage()?;
+            Ok(if h.show_coverage { "on" } else { "off" }.to_owned())
+        })
+    }
+
+    /// Update room width & depth in meters.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_set_dims(width_m: f32, depth_m: f32) -> u32 {
+        run(|p| {
+            home(p)?.set_dims(width_m, depth_m)?;
+            Ok(String::new())
+        })
+    }
+
+    /// Add a sensor node at canvas pixel `(px, py)` on a `(width, height)` canvas.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_add_node_px(px: f32, py: f32, width: u32, height: u32) -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let (xm, ym) = b.to_room_xy(px, py).ok_or_else(|| {
+                CoreError::Format("click inside the room area to place a node".to_owned())
+            })?;
+            let id = h.add_node(xm, ym)?;
+            Ok(format!("added node N{id} at ({xm:.2}, {ym:.2}) m"))
+        })
+    }
+
+    /// Hit-test a sensor node at canvas pixel `(px, py)`. Returns node ID or `-1`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_hit_node_px(px: f32, py: f32, width: u32, height: u32) -> i32 {
+        PAGE.with_borrow_mut(|p| {
+            let Some(h) = p.home.as_mut() else {
+                return -1;
+            };
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let hit = b.to_room_xy(px, py).and_then(|(xm, ym)| h.hit_node(xm, ym));
+            h.selected_node_id = hit;
+            hit.map_or(-1, |id| id as i32)
+        })
+    }
+
+    /// Move node `id` to canvas pixel `(px, py)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_move_node_px(id: u32, px: f32, py: f32, width: u32, height: u32) {
+        PAGE.with_borrow_mut(|p| {
+            if let Some(h) = p.home.as_mut() {
+                let b = home_map_plot_bounds(&h.floorplan, width, height);
+                if let Some((xm, ym)) = b.to_room_xy(px, py) {
+                    h.move_node(id as usize, xm, ym);
+                }
+            }
+        });
+    }
+
+    /// Remove the currently selected node (keeps at least 4 nodes).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_remove_selected_node() -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            let id = h
+                .selected_node_id
+                .ok_or_else(|| CoreError::Format("select a node first".to_owned()))?;
+            h.remove_node(id)?;
+            Ok(format!("removed node N{id}"))
+        })
+    }
+
+    /// Add a named zone from text in `p.input` (`name|x0|y0|x1|y1|outside`).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_add_zone() -> u32 {
+        run(|p| {
+            let raw = String::from_utf8(std::mem::take(&mut p.input))
+                .map_err(|_| CoreError::Format("zone text is not UTF-8".to_owned()))?;
+            let parts: Vec<&str> = raw.split('|').collect();
+            if parts.len() < 6 {
+                return Err(CoreError::Format(
+                    "expected name|x0|y0|x1|y1|outside".to_owned(),
+                ));
+            }
+            let num = |s: &str| {
+                s.trim()
+                    .parse::<f32>()
+                    .map_err(|_| CoreError::Format(format!("invalid number '{s}'")))
+            };
+            home(p)?.add_zone(
+                parts[0].to_owned(),
+                num(parts[1])?,
+                num(parts[2])?,
+                num(parts[3])?,
+                num(parts[4])?,
+                parts[5].trim() == "1" || parts[5].trim().eq_ignore_ascii_case("true"),
+            )?;
+            Ok("added zone".to_owned())
+        })
+    }
+
+    /// Write the activity log JSON into `p.text`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_events_json() -> u32 {
+        run(|p| Ok(activity_events_to_json(&home(p)?.activity)))
+    }
+
+    /// Write the current floorplan `room.json` into `p.text`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_export_json() -> u32 {
+        run(|p| Ok(home_floorplan_to_json(&home(p)?.floorplan)))
+    }
+
+    /// Tap the Home Map canvas during Case 002.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_case_tap(px: f32, py: f32, width: u32, height: u32) -> u32 {
+        let spot = PAGE.with_borrow(|p| {
+            let h = p.home.as_ref()?;
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let (xm, ym) = b.to_room_xy(px, py)?;
+            Some((xm, ym, h.at_ms))
+        });
+        let Some((xm, ym, ms)) = spot else {
+            return 0;
+        };
+        home_play(|case| case.tap(case.who_at(xm, ym, ms)))
+    }
+
+    /// Press a Case 002 button.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_case_press(button: u32) -> u32 {
+        home_play(|case| case.press(button as usize))
+    }
+
+    /// Skip the current Case 002 tap clue.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_case_give_up() -> u32 {
+        home_play(|case| {
+            let _ = case.give_up();
+            None
+        })
     }
 }
 

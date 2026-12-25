@@ -84,6 +84,7 @@ jobs:
           cargo run --locked --bin seefi -- verify-rti-stream
           cargo run --locked --bin seefi -- verify-wifi-scan
           cargo run --locked --bin seefi -- verify-bench-tools
+          cargo run --locked --bin seefi -- verify-home
 
       - name: Verify POSIX installer syntax (Unix)
         if: runner.os != 'Windows'

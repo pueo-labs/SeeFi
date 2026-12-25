@@ -1,5 +1,6 @@
 // Runs the finished page's program without a browser: node check.mjs <page.html>
-// Checks that it needs nothing from outside, draws the reference image exactly, and opens files.
+// Checks that it needs nothing from outside, draws the reference image exactly, opens files,
+// and exercises the Home Map, Case 002, coverage preview, sensor editing, and room.json export.
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
@@ -39,4 +40,22 @@ assert.equal(open([["scan.csv", row(0) + row(5)]]), 1, text());
 assert.match(text(), /REPLAY/);
 assert.equal(open([["photo.jpg", "not a scan"]]), 0);
 assert.equal(core.seefi_draw(0, 800, 600, 0), 1, "a failed open must keep the old recording");
-console.log(`PASS: the browser viewer draws the desktop's reference image (${REFERENCE}) and imports nothing`);
+
+// Home Floorplan Studio checks
+assert.equal(core.seefi_home_open_preset(0), 1, text());
+assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
+assert.equal(core.seefi_home_toggle_coverage(1), 1, text());
+assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
+assert.equal(core.seefi_home_add_node_px(400, 300, 800, 600), 1, text());
+assert.equal(core.seefi_home_remove_selected_node(), 1, text());
+assert.equal(core.seefi_home_export_json(), 1, text());
+assert.match(text(), /"zones"/);
+
+// Case 002 checks
+assert.equal(core.seefi_home_open_case(), 1, text());
+assert.equal(core.seefi_home_events_json(), 1, text());
+assert.match(text(), /Front Window/);
+assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
+assert.equal(core.seefi_home_set_transparent(1), undefined);
+assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
+console.log(`PASS: browser viewer matches reference (${REFERENCE}), imports nothing, and Home Map + Case 002 work`);

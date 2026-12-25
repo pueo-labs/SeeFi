@@ -166,6 +166,21 @@ fn print_help() {
     println!(
         "  verify-csi-stream                       Verify streaming ESP-CSI ingestion & MAC scrubbing"
     );
+    println!("  home-wifi [--synthetic] [--json] [--out <PNG>]");
+    println!(
+        "                                          Plain-English Wi-Fi channel check (beacons only)"
+    );
+    println!(
+        "  room-demo [--preset ranch-home|apartment|lab-room] --mesh-out <CSV> --room-out <JSON>"
+    );
+    println!("                                          Export synthetic Front Window RTI demo");
+    println!("  room-replay <MESH_CSV> [--room <JSON>] [--out <PNG>] [--json]");
+    println!(
+        "                                          Replay RTI mesh log as a zone activity timeline"
+    );
+    println!(
+        "  verify-home                             Verify Home Map, Case 002, home-wifi, ESPectre & home-test"
+    );
     println!(
         "  live-rti --source-file <PATH|-> [--room <JSON>] [--cal-samples <N>] [--max-packets <N>] [--render-out <PNG>]"
     );
@@ -2286,6 +2301,10 @@ fn main() -> ExitCode {
         Some("plan-layout") => exit_with("error", bench_cmds::cmd_plan_layout(&args[1..])),
         Some("watch-motion") => exit_with("error", bench_cmds::cmd_watch_motion(&args[1..])),
         Some("home-test") => exit_with("error", bench_cmds::cmd_home_test(&args[1..])),
+        Some("home-wifi") => exit_with("error", bench_cmds::cmd_home_wifi(&args[1..])),
+        Some("room-demo") => exit_with("error", bench_cmds::cmd_room_demo(&args[1..])),
+        Some("room-replay") => exit_with("error", bench_cmds::cmd_room_replay(&args[1..])),
+        Some("verify-home") => exit_with("FAIL", bench_cmds::run_verify_home()),
         Some("field-csi") => exit_with("error", bench_cmds::cmd_field_csi(&args[1..])),
         Some("field-people") => exit_with("error", bench_cmds::cmd_field_people(&args[1..])),
         Some("field-ranging") => exit_with("error", bench_cmds::cmd_field_ranging(&args[1..])),

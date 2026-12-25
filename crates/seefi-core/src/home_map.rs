@@ -1,0 +1,1655 @@
+//! Everyday home floorplan model, named zones, activity-log extractor, and 2D studio renderer.
+//!
+//! Turns raw Radio Tomographic Imaging (RTI) fields and node layouts into a picture a person at
+//! home can read immediately — with optional transparent RGBA compositing over a user's own
+//! uploaded building diagram.
+//!
+//! Epistemic & privacy invariants:
+//! - Every moving marker is described physically (attenuation depth in dB, speed in m/s,
+//!   uncalibrated uncertainty ring). It never claims species, identity, or human silhouettes.
+//! - Outside-ring areas (such as a front porch) are drawn as hatched blind spots.
+//! - Quiet periods never claim the home is empty.
+
+use std::fmt::Write as _;
+
+use crate::error::CoreError;
+use crate::json::Json;
+use crate::layout::{CLEAR, LayoutPlan, PARTIAL};
+use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
+use crate::provenance::SourceKind;
+use crate::render::FrameBuffer;
+use crate::rti::{RtiNode, RtiReconstruction, RtiRoomGeometry};
+
+/// Hard safety limits matching `rti_ingest.rs` so untrusted floorplan files cannot stall or OOM.
+pub const MAX_FLOORPLAN_SIDE_M: f32 = 50.0;
+/// Maximum number of perimeter nodes in a floorplan.
+pub const MAX_FLOORPLAN_NODES: usize = 32;
+/// Maximum number of named zones in a floorplan.
+pub const MAX_FLOORPLAN_ZONES: usize = 32;
+/// Maximum number of wall segments in a floorplan.
+pub const MAX_FLOORPLAN_WALLS: usize = 64;
+
+/// A named rectangular zone inside (or outside) the sensor ring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeZone {
+    /// Human-readable zone name (e.g., `"Front Window"`, `"Kitchen"`).
+    pub name: String,
+    /// Minimum X coordinate in meters (room-centered frame).
+    pub x_min: f32,
+    /// Minimum Y coordinate in meters.
+    pub y_min: f32,
+    /// Maximum X coordinate in meters.
+    pub x_max: f32,
+    /// Maximum Y coordinate in meters.
+    pub y_max: f32,
+    /// `true` for areas outside the sensor ring where radio tomography is blind.
+    pub outside_ring: bool,
+}
+
+impl HomeZone {
+    /// Return whether `(x_m, y_m)` falls inside this zone's bounding rectangle.
+    #[must_use]
+    pub fn contains(&self, x_m: f32, y_m: f32) -> bool {
+        x_m >= self.x_min && x_m <= self.x_max && y_m >= self.y_min && y_m <= self.y_max
+    }
+
+    /// Return the geometric center `(cx, cy)` in meters.
+    #[must_use]
+    pub fn center(&self) -> (f32, f32) {
+        (
+            0.5 * (self.x_min + self.x_max),
+            0.5 * (self.y_min + self.y_max),
+        )
+    }
+}
+
+/// An interior or exterior wall segment drawn on the floorplan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeWall {
+    /// Start X in meters.
+    pub x1: f32,
+    /// Start Y in meters.
+    pub y1: f32,
+    /// End X in meters.
+    pub x2: f32,
+    /// End Y in meters.
+    pub y2: f32,
+    /// Optional short label (e.g., `"Drywall"`, `"Front Wall"`).
+    pub label: String,
+}
+
+/// Complete floorplan topology extending `room.json` with optional walls and named zones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeFloorplan {
+    /// Floorplan title.
+    pub name: String,
+    /// Underlying RTI room dimensions and optional partition wall.
+    pub room: RtiRoomGeometry,
+    /// Sensor node locations (IDs + meter coordinates).
+    pub nodes: Vec<RtiNode>,
+    /// Interior walls and doorways drawn for orientation.
+    pub walls: Vec<HomeWall>,
+    /// Named zones used by the map labels and activity-log extractor.
+    pub zones: Vec<HomeZone>,
+}
+
+/// Built-in starter floorplans so homeowners can explore before uploading their own diagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomePreset {
+    /// Single-story 8 × 6 m home with Porch blind spot, Front Window, Living Room, Hallway, Kitchen, Bedroom.
+    RanchHome,
+    /// Compact 6 × 5 m apartment with Living Area, Kitchenette, Entry, and Bedroom.
+    Apartment,
+    /// Default 6 × 5 m two-room test lab matching `RtiRoomGeometry::default()`.
+    LabRoom,
+}
+
+impl HomePreset {
+    /// Parse a CLI or browser preset identifier.
+    #[must_use]
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "ranch-home" | "ranch" | "home" => Some(Self::RanchHome),
+            "apartment" | "apt" => Some(Self::Apartment),
+            "lab-room" | "lab" => Some(Self::LabRoom),
+            _ => None,
+        }
+    }
+
+    /// Stable identifier string.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::RanchHome => "ranch-home",
+            Self::Apartment => "apartment",
+            Self::LabRoom => "lab-room",
+        }
+    }
+
+    /// Build the starter [`HomeFloorplan`] with evenly placed perimeter nodes.
+    #[must_use]
+    pub fn floorplan(self) -> HomeFloorplan {
+        match self {
+            Self::RanchHome => {
+                let room = RtiRoomGeometry {
+                    width_m: 8.0,
+                    depth_m: 6.0,
+                    height_m: 2.8,
+                    partition_y_m: 0.2,
+                    partition_x_span: (-4.0, 0.8),
+                    partition_loss_db: 3.2,
+                    sensor_z_m: 1.15,
+                };
+                // 12 perimeter nodes placed along the exterior walls of the 8 x 6 m house.
+                let pts = [
+                    (-3.9, -2.9),
+                    (-1.3, -2.9),
+                    (1.3, -2.9),
+                    (3.9, -2.9),
+                    (3.9, -0.9),
+                    (3.9, 1.0),
+                    (3.9, 2.9),
+                    (1.3, 2.9),
+                    (-1.3, 2.9),
+                    (-3.9, 2.9),
+                    (-3.9, 1.0),
+                    (-3.9, -0.9),
+                ];
+                let nodes = pts
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &(x_m, y_m))| RtiNode {
+                        id,
+                        x_m,
+                        y_m,
+                        z_m: 1.15,
+                    })
+                    .collect();
+                let walls = vec![
+                    HomeWall {
+                        x1: -4.0,
+                        y1: 0.2,
+                        x2: -0.9,
+                        y2: 0.2,
+                        label: "Drywall".to_owned(),
+                    },
+                    HomeWall {
+                        x1: 0.3,
+                        y1: 0.2,
+                        x2: 1.6,
+                        y2: 0.2,
+                        label: "Doorway".to_owned(),
+                    },
+                    HomeWall {
+                        x1: 1.6,
+                        y1: -3.0,
+                        x2: 1.6,
+                        y2: -0.6,
+                        label: "Half wall".to_owned(),
+                    },
+                    HomeWall {
+                        x1: -1.1,
+                        y1: 0.2,
+                        x2: -1.1,
+                        y2: 3.0,
+                        label: "Bedroom wall".to_owned(),
+                    },
+                ];
+                let zones = vec![
+                    HomeZone {
+                        name: "Porch (outside ring)".to_owned(),
+                        x_min: -1.8,
+                        y_min: 3.0,
+                        x_max: 2.0,
+                        y_max: 4.1,
+                        outside_ring: true,
+                    },
+                    HomeZone {
+                        name: "Front Window".to_owned(),
+                        x_min: -1.0,
+                        y_min: 1.5,
+                        x_max: 1.9,
+                        y_max: 3.0,
+                        outside_ring: false,
+                    },
+                    HomeZone {
+                        name: "Bedroom".to_owned(),
+                        x_min: -4.0,
+                        y_min: 0.2,
+                        x_max: -1.1,
+                        y_max: 3.0,
+                        outside_ring: false,
+                    },
+                    HomeZone {
+                        name: "Kitchen".to_owned(),
+                        x_min: 1.6,
+                        y_min: -3.0,
+                        x_max: 4.0,
+                        y_max: 0.2,
+                        outside_ring: false,
+                    },
+                    HomeZone {
+                        name: "Hallway".to_owned(),
+                        x_min: -1.0,
+                        y_min: -0.6,
+                        x_max: 1.6,
+                        y_max: 1.5,
+                        outside_ring: false,
+                    },
+                    HomeZone {
+                        name: "Living Room".to_owned(),
+                        x_min: -4.0,
+                        y_min: -3.0,
+                        x_max: -0.9,
+                        y_max: 0.2,
+                        outside_ring: false,
+                    },
+                    HomeZone {
+                        name: "Dining".to_owned(),
+                        x_min: 1.9,
+                        y_min: 0.2,
+                        x_max: 4.0,
+                        y_max: 3.0,
+                        outside_ring: false,
+                    },
+                ];
+                HomeFloorplan {
+                    name: "Ranch Home (8 x 6 m)".to_owned(),
+                    room,
+                    nodes,
+                    walls,
+                    zones,
+                }
+            }
+            Self::Apartment => {
+                let room = RtiRoomGeometry {
+                    width_m: 6.0,
+                    depth_m: 5.0,
+                    height_m: 2.6,
+                    partition_y_m: 0.3,
+                    partition_x_span: (-3.0, 1.4),
+                    partition_loss_db: 2.8,
+                    sensor_z_m: 1.15,
+                };
+                let pts = [
+                    (-2.9, -2.4),
+                    (-0.9, -2.4),
+                    (1.0, -2.4),
+                    (2.9, -2.4),
+                    (2.9, -0.8),
+                    (2.9, 0.8),
+                    (2.9, 2.4),
+                    (1.0, 2.4),
+                    (-0.9, 2.4),
+                    (-2.9, 2.4),
+                    (-2.9, 0.8),
+                    (-2.9, -0.8),
+                ];
+                let nodes = pts
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &(x_m, y_m))| RtiNode {
+                        id,
+                        x_m,
+                        y_m,
+                        z_m: 1.15,
+                    })
+                    .collect();
+                HomeFloorplan {
+                    name: "Apartment (6 x 5 m)".to_owned(),
+                    room,
+                    nodes,
+                    walls: vec![HomeWall {
+                        x1: -3.0,
+                        y1: 0.3,
+                        x2: 1.2,
+                        y2: 0.3,
+                        label: "Wall".to_owned(),
+                    }],
+                    zones: vec![
+                        HomeZone {
+                            name: "Living Area".to_owned(),
+                            x_min: -3.0,
+                            y_min: -2.5,
+                            x_max: 1.0,
+                            y_max: 0.3,
+                            outside_ring: false,
+                        },
+                        HomeZone {
+                            name: "Kitchenette".to_owned(),
+                            x_min: 1.0,
+                            y_min: -2.5,
+                            x_max: 3.0,
+                            y_max: 0.3,
+                            outside_ring: false,
+                        },
+                        HomeZone {
+                            name: "Bedroom".to_owned(),
+                            x_min: -3.0,
+                            y_min: 0.3,
+                            x_max: 1.2,
+                            y_max: 2.5,
+                            outside_ring: false,
+                        },
+                        HomeZone {
+                            name: "Entry".to_owned(),
+                            x_min: 1.2,
+                            y_min: 0.3,
+                            x_max: 3.0,
+                            y_max: 2.5,
+                            outside_ring: false,
+                        },
+                        HomeZone {
+                            name: "Stairwell (outside ring)".to_owned(),
+                            x_min: 1.2,
+                            y_min: 2.5,
+                            x_max: 3.0,
+                            y_max: 3.4,
+                            outside_ring: true,
+                        },
+                    ],
+                }
+            }
+            Self::LabRoom => {
+                let room = RtiRoomGeometry::default();
+                let nodes = crate::rti::RtiSolver::build_default(room)
+                    .map(|s| s.nodes)
+                    .unwrap_or_default();
+                HomeFloorplan {
+                    name: "Lab Room (6 x 5 m)".to_owned(),
+                    room,
+                    nodes,
+                    walls: vec![HomeWall {
+                        x1: room.partition_x_span.0,
+                        y1: room.partition_y_m,
+                        x2: room.partition_x_span.1,
+                        y2: room.partition_y_m,
+                        label: "Drywall".to_owned(),
+                    }],
+                    zones: vec![
+                        HomeZone {
+                            name: "Front Zone".to_owned(),
+                            x_min: -3.0,
+                            y_min: -2.5,
+                            x_max: 3.0,
+                            y_max: room.partition_y_m,
+                            outside_ring: false,
+                        },
+                        HomeZone {
+                            name: "Behind Wall".to_owned(),
+                            x_min: -3.0,
+                            y_min: room.partition_y_m,
+                            x_max: 3.0,
+                            y_max: 2.5,
+                            outside_ring: false,
+                        },
+                    ],
+                }
+            }
+        }
+    }
+}
+
+impl HomeFloorplan {
+    /// Return the name of the first zone containing `(x_m, y_m)`, preferring interior zones.
+    #[must_use]
+    pub fn zone_name_at(&self, x_m: f32, y_m: f32) -> String {
+        self.zones
+            .iter()
+            .filter(|z| !z.outside_ring)
+            .find(|z| z.contains(x_m, y_m))
+            .or_else(|| self.zones.iter().find(|z| z.contains(x_m, y_m)))
+            .map_or_else(|| "Open Floor".to_owned(), |z| z.name.clone())
+    }
+}
+
+/// Parse a `room.json` or extended `HomeFloorplan` JSON file (strictly bounded).
+pub fn parse_home_floorplan_json(text: &str) -> Result<HomeFloorplan, CoreError> {
+    let j = Json::parse(text)?;
+    let def = RtiRoomGeometry::default();
+    let num_or = |k: &str, d: f32| j.get(k).and_then(Json::num).map_or(d, |v| v as f32);
+    let width_m = num_or("width_m", def.width_m);
+    let depth_m = num_or("depth_m", def.depth_m);
+    let height_m = num_or("height_m", def.height_m);
+    let partition_y_m = num_or("partition_y_m", def.partition_y_m);
+    let px_min = num_or("partition_x_min", def.partition_x_span.0);
+    let px_max = num_or("partition_x_max", def.partition_x_span.1);
+    let partition_loss_db = num_or("partition_loss_db", def.partition_loss_db);
+    let sensor_z_m = num_or("sensor_z_m", def.sensor_z_m);
+
+    if [
+        width_m,
+        depth_m,
+        height_m,
+        partition_y_m,
+        px_min,
+        px_max,
+        partition_loss_db,
+        sensor_z_m,
+    ]
+    .iter()
+    .any(|v| !v.is_finite() || v.abs() > MAX_FLOORPLAN_SIDE_M)
+        || width_m < 1.5
+        || depth_m < 1.5
+        || height_m < 1.5
+    {
+        return Err(CoreError::Format(format!(
+            "floorplan dimensions must be finite, >= 1.5 m, and <= {MAX_FLOORPLAN_SIDE_M} m"
+        )));
+    }
+
+    let nodes_arr = j
+        .get("nodes")
+        .and_then(Json::arr)
+        .ok_or_else(|| CoreError::Format("floorplan JSON missing \"nodes\" array".to_owned()))?;
+    if nodes_arr.len() < 4 || nodes_arr.len() > MAX_FLOORPLAN_NODES {
+        return Err(CoreError::Format(format!(
+            "floorplan requires 4..={MAX_FLOORPLAN_NODES} nodes (got {})",
+            nodes_arr.len()
+        )));
+    }
+    let mut nodes = Vec::with_capacity(nodes_arr.len());
+    for item in nodes_arr {
+        let id = item
+            .get("id")
+            .and_then(Json::num)
+            .ok_or_else(|| CoreError::Format("node missing numeric \"id\"".to_owned()))?;
+        let x_m = item
+            .get("x_m")
+            .and_then(Json::num)
+            .ok_or_else(|| CoreError::Format("node missing numeric \"x_m\"".to_owned()))?;
+        let y_m = item
+            .get("y_m")
+            .and_then(Json::num)
+            .ok_or_else(|| CoreError::Format("node missing numeric \"y_m\"".to_owned()))?;
+        let z_m = item
+            .get("z_m")
+            .and_then(Json::num)
+            .unwrap_or(f64::from(sensor_z_m));
+        if ![x_m, y_m, z_m]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= f64::from(MAX_FLOORPLAN_SIDE_M))
+        {
+            return Err(CoreError::Format(format!(
+                "node coordinates must stay within {MAX_FLOORPLAN_SIDE_M} m"
+            )));
+        }
+        nodes.push(RtiNode {
+            id: id.max(0.0).round() as usize,
+            x_m: x_m as f32,
+            y_m: y_m as f32,
+            z_m: z_m as f32,
+        });
+    }
+
+    let mut walls = Vec::new();
+    if let Some(arr) = j.get("walls").and_then(Json::arr) {
+        if arr.len() > MAX_FLOORPLAN_WALLS {
+            return Err(CoreError::Format(format!(
+                "floorplan supports at most {MAX_FLOORPLAN_WALLS} walls"
+            )));
+        }
+        for w in arr {
+            let x1 = w.get("x1").and_then(Json::num).unwrap_or(0.0) as f32;
+            let y1 = w.get("y1").and_then(Json::num).unwrap_or(0.0) as f32;
+            let x2 = w.get("x2").and_then(Json::num).unwrap_or(0.0) as f32;
+            let y2 = w.get("y2").and_then(Json::num).unwrap_or(0.0) as f32;
+            if [x1, y1, x2, y2]
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_FLOORPLAN_SIDE_M)
+            {
+                let label = w
+                    .get("label")
+                    .and_then(Json::str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(24)
+                    .collect();
+                walls.push(HomeWall {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    label,
+                });
+            }
+        }
+    }
+
+    let mut zones = Vec::new();
+    if let Some(arr) = j.get("zones").and_then(Json::arr) {
+        if arr.len() > MAX_FLOORPLAN_ZONES {
+            return Err(CoreError::Format(format!(
+                "floorplan supports at most {MAX_FLOORPLAN_ZONES} zones"
+            )));
+        }
+        for z in arr {
+            let name: String = z
+                .get("name")
+                .and_then(Json::str)
+                .unwrap_or("Zone")
+                .chars()
+                .take(36)
+                .collect();
+            let x0 = z.get("x_min").and_then(Json::num).unwrap_or(0.0) as f32;
+            let y0 = z.get("y_min").and_then(Json::num).unwrap_or(0.0) as f32;
+            let x1 = z.get("x_max").and_then(Json::num).unwrap_or(0.0) as f32;
+            let y1 = z.get("y_max").and_then(Json::num).unwrap_or(0.0) as f32;
+            let outside_ring = matches!(z.get("outside_ring"), Some(Json::Bool(true)));
+            if [x0, y0, x1, y1]
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= MAX_FLOORPLAN_SIDE_M)
+            {
+                zones.push(HomeZone {
+                    name,
+                    x_min: x0.min(x1),
+                    y_min: y0.min(y1),
+                    x_max: x0.max(x1),
+                    y_max: y0.max(y1),
+                    outside_ring,
+                });
+            }
+        }
+    }
+
+    let name: String = j
+        .get("name")
+        .and_then(Json::str)
+        .unwrap_or("Custom Home")
+        .chars()
+        .take(48)
+        .collect();
+
+    Ok(HomeFloorplan {
+        name,
+        room: RtiRoomGeometry {
+            width_m,
+            depth_m,
+            height_m,
+            partition_y_m,
+            partition_x_span: (px_min.min(px_max), px_min.max(px_max)),
+            partition_loss_db,
+            sensor_z_m,
+        },
+        nodes,
+        walls,
+        zones,
+    })
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Serialize a [`HomeFloorplan`] to backwards-compatible `room.json` format.
+#[must_use]
+pub fn home_floorplan_to_json(fp: &HomeFloorplan) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "{{");
+    let _ = writeln!(s, "  \"name\": \"{}\",", json_escape(&fp.name));
+    let _ = writeln!(
+        s,
+        "  \"width_m\": {:.2}, \"depth_m\": {:.2}, \"height_m\": {:.2},",
+        fp.room.width_m, fp.room.depth_m, fp.room.height_m
+    );
+    let _ = writeln!(
+        s,
+        "  \"partition_y_m\": {:.2}, \"partition_x_min\": {:.2}, \"partition_x_max\": {:.2},",
+        fp.room.partition_y_m, fp.room.partition_x_span.0, fp.room.partition_x_span.1
+    );
+    let _ = writeln!(
+        s,
+        "  \"partition_loss_db\": {:.2}, \"sensor_z_m\": {:.2},",
+        fp.room.partition_loss_db, fp.room.sensor_z_m
+    );
+    let _ = writeln!(s, "  \"nodes\": [");
+    for (i, n) in fp.nodes.iter().enumerate() {
+        let comma = if i + 1 < fp.nodes.len() { "," } else { "" };
+        let _ = writeln!(
+            s,
+            "    {{\"id\": {}, \"x_m\": {:.2}, \"y_m\": {:.2}, \"z_m\": {:.2}}}{comma}",
+            n.id, n.x_m, n.y_m, n.z_m
+        );
+    }
+    let _ = writeln!(s, "  ],");
+    let _ = writeln!(s, "  \"walls\": [");
+    for (i, w) in fp.walls.iter().enumerate() {
+        let comma = if i + 1 < fp.walls.len() { "," } else { "" };
+        let _ = writeln!(
+            s,
+            "    {{\"x1\": {:.2}, \"y1\": {:.2}, \"x2\": {:.2}, \"y2\": {:.2}, \"label\": \"{}\"}}{comma}",
+            w.x1,
+            w.y1,
+            w.x2,
+            w.y2,
+            json_escape(&w.label)
+        );
+    }
+    let _ = writeln!(s, "  ],");
+    let _ = writeln!(s, "  \"zones\": [");
+    for (i, z) in fp.zones.iter().enumerate() {
+        let comma = if i + 1 < fp.zones.len() { "," } else { "" };
+        let _ = writeln!(
+            s,
+            "    {{\"name\": \"{}\", \"x_min\": {:.2}, \"y_min\": {:.2}, \"x_max\": {:.2}, \"y_max\": {:.2}, \"outside_ring\": {}}}{comma}",
+            json_escape(&z.name),
+            z.x_min,
+            z.y_min,
+            z.x_max,
+            z.y_max,
+            z.outside_ring
+        );
+    }
+    let _ = writeln!(s, "  ]");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+/// One honest, plain-English physical event derived from tracked RTI hotspots.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActivityEvent {
+    /// A new attenuation shadow appeared in a zone.
+    ZoneEntered {
+        /// Timestamp in milliseconds.
+        ts_ms: u64,
+        /// Ephemeral track identifier (not an identity).
+        track_id: u32,
+        /// Zone name.
+        zone: String,
+        /// Peak attenuation depth in dB.
+        peak_db: f32,
+        /// Uncalibrated uncertainty radius in meters.
+        uncertainty_m: f32,
+    },
+    /// A tracked shadow moved from one zone to another.
+    ZoneCrossed {
+        /// Time the shadow left the previous zone (ms).
+        start_ms: u64,
+        /// Time the shadow entered the new zone (ms).
+        end_ms: u64,
+        /// Ephemeral track identifier.
+        track_id: u32,
+        /// Previous zone name.
+        from_zone: String,
+        /// New zone name.
+        to_zone: String,
+        /// Estimated speed between zone sightings (m/s).
+        speed_mps: f32,
+        /// Peak attenuation depth in dB.
+        peak_db: f32,
+        /// Uncalibrated uncertainty radius in meters.
+        uncertainty_m: f32,
+    },
+    /// A tracked shadow stayed inside one zone for an extended span.
+    ZoneLingered {
+        /// Linger start time (ms).
+        start_ms: u64,
+        /// Linger end time (ms).
+        end_ms: u64,
+        /// Ephemeral track identifier.
+        track_id: u32,
+        /// Zone name.
+        zone: String,
+        /// Duration in seconds.
+        duration_s: f32,
+        /// Average peak attenuation depth in dB.
+        peak_db: f32,
+    },
+    /// Enough mesh links went silent to degrade room coverage.
+    CoverageDegraded {
+        /// Timestamp in milliseconds.
+        ts_ms: u64,
+        /// Online links contributing to this frame.
+        active_links: usize,
+        /// Total configured links in the mesh.
+        total_links: usize,
+    },
+}
+
+impl ActivityEvent {
+    /// Timestamp suitable for jumping the playhead when clicked.
+    #[must_use]
+    pub const fn jump_ms(&self) -> u64 {
+        match self {
+            Self::ZoneEntered { ts_ms, .. } | Self::CoverageDegraded { ts_ms, .. } => *ts_ms,
+            Self::ZoneCrossed { end_ms, .. } => *end_ms,
+            Self::ZoneLingered { start_ms, .. } => *start_ms,
+        }
+    }
+
+    /// Plain-English description without claiming species or identity.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::ZoneEntered {
+                track_id,
+                zone,
+                peak_db,
+                uncertainty_m,
+                ..
+            } => format!(
+                "Shadow #{track_id} appeared in {zone} ({}, +/-{uncertainty_m:.2} m uncal)",
+                shadow_descriptor(*peak_db, None)
+            ),
+            Self::ZoneCrossed {
+                track_id,
+                from_zone,
+                to_zone,
+                speed_mps,
+                peak_db,
+                ..
+            } => format!(
+                "Shadow #{track_id}: {from_zone} -> {to_zone} ({})",
+                shadow_descriptor(*peak_db, Some(*speed_mps))
+            ),
+            Self::ZoneLingered {
+                track_id,
+                zone,
+                duration_s,
+                peak_db,
+                ..
+            } => format!(
+                "Shadow #{track_id} lingered in {zone} for {duration_s:.1} s (~{peak_db:.1} dB)"
+            ),
+            Self::CoverageDegraded {
+                active_links,
+                total_links,
+                ..
+            } => format!(
+                "Coverage degraded: {active_links}/{total_links} links online (missing links, not a person)"
+            ),
+        }
+    }
+}
+
+/// Honest physical descriptor for a radio attenuation shadow (never claims species or identity).
+#[must_use]
+pub fn shadow_descriptor(peak_db: f32, speed_mps: Option<f32>) -> String {
+    let weight = if peak_db < 2.6 {
+        "lighter"
+    } else if peak_db < 3.6 {
+        "medium"
+    } else {
+        "heavier"
+    };
+    match speed_mps {
+        Some(v) if v >= 1.25 => format!("{weight}, fast shadow (~{peak_db:.1} dB, {v:.1} m/s)"),
+        Some(v) if v >= 0.4 => format!("{weight} shadow (~{peak_db:.1} dB, {v:.1} m/s)"),
+        Some(v) => format!("{weight}, slow shadow (~{peak_db:.1} dB, {v:.1} m/s)"),
+        None => format!("{weight} shadow (~{peak_db:.1} dB)"),
+    }
+}
+
+/// One position breadcrumb along a tracked shadow's path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackPoint {
+    /// Timestamp in milliseconds.
+    pub ts_ms: u64,
+    /// X coordinate in meters.
+    pub x_m: f32,
+    /// Y coordinate in meters.
+    pub y_m: f32,
+    /// Reconstructed attenuation peak in dB.
+    pub peak_db: f32,
+}
+
+/// Tracked attenuation trail extracted across frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivityTrack {
+    /// Ephemeral track identifier.
+    pub id: u32,
+    /// Time-ordered positions.
+    pub points: Vec<TrackPoint>,
+}
+
+/// Extracted zone events and shadow trails for a sequence of reconstructed frames.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActivityTimeline {
+    /// Timestamped plain-English events.
+    pub events: Vec<ActivityEvent>,
+    /// Per-track trails used to draw fading breadcrumbs.
+    pub tracks: Vec<ActivityTrack>,
+}
+
+struct LiveTrack {
+    id: u32,
+    last_ts_ms: u64,
+    last_x: f32,
+    last_y: f32,
+    zone: String,
+    zone_enter_ms: u64,
+    zone_peak_sum: f32,
+    zone_peak_count: u32,
+    linger_emitted: bool,
+    points: Vec<TrackPoint>,
+}
+
+/// Extract honest zone crossings, lingers, coverage drops, and motion trails from RTI frames.
+#[must_use]
+pub fn extract_activity_timeline(
+    fp: &HomeFloorplan,
+    frames: &[RtiReconstruction],
+    total_links: usize,
+) -> ActivityTimeline {
+    const MAX_MATCH_DIST_M: f32 = 2.0;
+    const MAX_TRACK_IDLE_MS: u64 = 6_000;
+    const LINGER_THRESHOLD_MS: u64 = 5_000;
+
+    let mut events = Vec::new();
+    let mut finished_tracks: Vec<ActivityTrack> = Vec::new();
+    let mut active: Vec<LiveTrack> = Vec::new();
+    let mut next_id = 1u32;
+    let mut was_degraded = false;
+    let degraded_limit = ((total_links as f32) * 0.90).floor() as usize;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let ts_ms = frame.log_ts_ms.unwrap_or((idx as u64) * 500);
+        let degraded = total_links > 0 && frame.online_links < degraded_limit;
+        if degraded && !was_degraded {
+            events.push(ActivityEvent::CoverageDegraded {
+                ts_ms,
+                active_links: frame.online_links,
+                total_links,
+            });
+        }
+        was_degraded = degraded;
+
+        // Retire idle tracks.
+        let mut keep = Vec::with_capacity(active.len());
+        for t in active {
+            if ts_ms.saturating_sub(t.last_ts_ms) > MAX_TRACK_IDLE_MS {
+                finished_tracks.push(ActivityTrack {
+                    id: t.id,
+                    points: t.points,
+                });
+            } else {
+                keep.push(t);
+            }
+        }
+        active = keep;
+
+        let mut matched_tracks = vec![false; active.len()];
+        for hs in &frame.hotspots {
+            let mut best: Option<(usize, f32)> = None;
+            for (ti, t) in active.iter().enumerate() {
+                if matched_tracks[ti] {
+                    continue;
+                }
+                let d = (hs.x_m - t.last_x).hypot(hs.y_m - t.last_y);
+                if d <= MAX_MATCH_DIST_M && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((ti, d));
+                }
+            }
+            let zone = fp.zone_name_at(hs.x_m, hs.y_m);
+            if let Some((ti, dist)) = best {
+                matched_tracks[ti] = true;
+                let t = &mut active[ti];
+                let dt_s = (ts_ms.saturating_sub(t.last_ts_ms) as f32 / 1_000.0).max(0.25);
+                let speed_mps = (dist / dt_s).clamp(0.0, 6.0);
+                if zone != t.zone {
+                    events.push(ActivityEvent::ZoneCrossed {
+                        start_ms: t.last_ts_ms,
+                        end_ms: ts_ms,
+                        track_id: t.id,
+                        from_zone: t.zone.clone(),
+                        to_zone: zone.clone(),
+                        speed_mps,
+                        peak_db: hs.peak_attenuation,
+                        uncertainty_m: hs.uncertainty_radius_m,
+                    });
+                    t.zone = zone;
+                    t.zone_enter_ms = ts_ms;
+                    t.zone_peak_sum = hs.peak_attenuation;
+                    t.zone_peak_count = 1;
+                    t.linger_emitted = false;
+                } else {
+                    t.zone_peak_sum += hs.peak_attenuation;
+                    t.zone_peak_count += 1;
+                    let held_ms = ts_ms.saturating_sub(t.zone_enter_ms);
+                    if !t.linger_emitted && held_ms >= LINGER_THRESHOLD_MS {
+                        t.linger_emitted = true;
+                        events.push(ActivityEvent::ZoneLingered {
+                            start_ms: t.zone_enter_ms,
+                            end_ms: ts_ms,
+                            track_id: t.id,
+                            zone: t.zone.clone(),
+                            duration_s: held_ms as f32 / 1_000.0,
+                            peak_db: t.zone_peak_sum / (t.zone_peak_count.max(1) as f32),
+                        });
+                    }
+                }
+                t.last_ts_ms = ts_ms;
+                t.last_x = hs.x_m;
+                t.last_y = hs.y_m;
+                t.points.push(TrackPoint {
+                    ts_ms,
+                    x_m: hs.x_m,
+                    y_m: hs.y_m,
+                    peak_db: hs.peak_attenuation,
+                });
+            } else {
+                let id = next_id;
+                next_id += 1;
+                events.push(ActivityEvent::ZoneEntered {
+                    ts_ms,
+                    track_id: id,
+                    zone: zone.clone(),
+                    peak_db: hs.peak_attenuation,
+                    uncertainty_m: hs.uncertainty_radius_m,
+                });
+                active.push(LiveTrack {
+                    id,
+                    last_ts_ms: ts_ms,
+                    last_x: hs.x_m,
+                    last_y: hs.y_m,
+                    zone,
+                    zone_enter_ms: ts_ms,
+                    zone_peak_sum: hs.peak_attenuation,
+                    zone_peak_count: 1,
+                    linger_emitted: false,
+                    points: vec![TrackPoint {
+                        ts_ms,
+                        x_m: hs.x_m,
+                        y_m: hs.y_m,
+                        peak_db: hs.peak_attenuation,
+                    }],
+                });
+                matched_tracks.push(true);
+            }
+        }
+    }
+
+    for t in active {
+        finished_tracks.push(ActivityTrack {
+            id: t.id,
+            points: t.points,
+        });
+    }
+    finished_tracks.sort_by_key(|t| t.id);
+
+    ActivityTimeline {
+        events,
+        tracks: finished_tracks,
+    }
+}
+
+/// Format an [`ActivityTimeline`] as a clean plain-text log for the terminal.
+#[must_use]
+pub fn format_activity_log(timeline: &ActivityTimeline) -> String {
+    if timeline.events.is_empty() {
+        return "No zone events detected. A quiet log never proves the home is empty.\n".to_owned();
+    }
+    let mut out = String::new();
+    for ev in &timeline.events {
+        let ms = ev.jump_ms();
+        let _ = writeln!(
+            out,
+            "T+{:02}:{:02}.{}  {}",
+            ms / 60_000,
+            (ms % 60_000) / 1_000,
+            (ms % 1_000) / 100,
+            ev.describe()
+        );
+    }
+    out.push_str("Note: shadows show RF attenuation only, never identity or species. No motion != empty room.\n");
+    out
+}
+
+/// Serialize an [`ActivityTimeline`]'s events to JSON (consumed by the browser viewer).
+#[must_use]
+pub fn activity_events_to_json(timeline: &ActivityTimeline) -> String {
+    let mut s = String::from("[");
+    for (i, ev) in timeline.events.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let kind = match ev {
+            ActivityEvent::ZoneEntered { .. } => "enter",
+            ActivityEvent::ZoneCrossed { .. } => "cross",
+            ActivityEvent::ZoneLingered { .. } => "linger",
+            ActivityEvent::CoverageDegraded { .. } => "degraded",
+        };
+        let ms = ev.jump_ms();
+        let _ = write!(
+            s,
+            "{{\"ts_ms\":{ms},\"kind\":\"{kind}\",\"text\":\"{}\"}}",
+            json_escape(&ev.describe())
+        );
+    }
+    s.push(']');
+    s
+}
+
+/// Pixel-to-meter bounds of the equal-aspect floorplan plot inside `(width, height)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomeMapBounds {
+    /// Plot left pixel.
+    pub x: i32,
+    /// Plot top pixel.
+    pub y: i32,
+    /// Plot width in pixels.
+    pub w: i32,
+    /// Plot height in pixels.
+    pub h: i32,
+    /// World center X (meters).
+    pub mid_wx: f32,
+    /// World center Y (meters).
+    pub mid_wy: f32,
+    /// Pixels per meter (equal along X and Y).
+    pub scale: f32,
+}
+
+impl HomeMapBounds {
+    /// Convert room meters `(x_m, y_m)` to framebuffer pixel coordinates `(px, py)`.
+    #[must_use]
+    pub fn to_px(&self, x_m: f32, y_m: f32) -> (f32, f32) {
+        let mid_px = self.x as f32 + 0.5 * self.w as f32;
+        let mid_py = self.y as f32 + 0.5 * self.h as f32;
+        (
+            mid_px + (x_m - self.mid_wx) * self.scale,
+            mid_py - (y_m - self.mid_wy) * self.scale,
+        )
+    }
+
+    /// Convert framebuffer pixel coordinates `(px, py)` back to room meters `(x_m, y_m)`.
+    #[must_use]
+    pub fn to_room_xy(&self, px: f32, py: f32) -> Option<(f32, f32)> {
+        if px < self.x as f32
+            || px > (self.x + self.w) as f32
+            || py < self.y as f32
+            || py > (self.y + self.h) as f32
+            || self.scale <= 0.0
+        {
+            return None;
+        }
+        let mid_px = self.x as f32 + 0.5 * self.w as f32;
+        let mid_py = self.y as f32 + 0.5 * self.h as f32;
+        Some((
+            self.mid_wx + (px - mid_px) / self.scale,
+            self.mid_wy - (py - mid_py) / self.scale,
+        ))
+    }
+}
+
+/// Compute equal-aspect plot bounds covering the room plus any `outside_ring` zones.
+#[must_use]
+pub fn home_map_plot_bounds(fp: &HomeFloorplan, width: u32, height: u32) -> HomeMapBounds {
+    let mut min_x = -fp.room.width_m * 0.5;
+    let mut max_x = fp.room.width_m * 0.5;
+    let mut min_y = -fp.room.depth_m * 0.5;
+    let mut max_y = fp.room.depth_m * 0.5;
+    for z in &fp.zones {
+        min_x = min_x.min(z.x_min);
+        max_x = max_x.max(z.x_max);
+        min_y = min_y.min(z.y_min);
+        max_y = max_y.max(z.y_max);
+    }
+    let pad = 0.55_f32;
+    min_x -= pad;
+    max_x += pad;
+    min_y -= pad;
+    max_y += pad;
+
+    let x = 20_i32;
+    let y = 44_i32;
+    let w = (width as i32 - 40).max(80);
+    let h = (height as i32 - 78).max(80);
+    let scale = (w as f32 / (max_x - min_x).max(1.0))
+        .min(h as f32 / (max_y - min_y).max(1.0))
+        .max(1.0);
+    HomeMapBounds {
+        x,
+        y,
+        w,
+        h,
+        mid_wx: 0.5 * (min_x + max_x),
+        mid_wy: 0.5 * (min_y + max_y),
+        scale,
+    }
+}
+
+/// Rendering options for [`render_home_map`] and [`render_home_map_rgba`].
+#[derive(Debug, Clone, Copy)]
+pub struct HomeMapRenderConfig<'a> {
+    /// Viewport width in pixels (`>= 320`).
+    pub width: u32,
+    /// Viewport height in pixels (`>= 240`).
+    pub height: u32,
+    /// Active colormap.
+    pub palette: PaletteKind,
+    /// Provenance badge (`Synthetic`, `Replay`, or `Live`).
+    pub source: SourceKind,
+    /// Optional current recording timestamp in milliseconds.
+    pub at_ms: Option<u64>,
+    /// Optional current RTI reconstruction frame to draw as a heatmap & markers.
+    pub recon: Option<&'a RtiReconstruction>,
+    /// Optional coverage prediction overlay (`plan_layout`).
+    pub coverage: Option<&'a LayoutPlan>,
+    /// Optional extracted tracks for fading breadcrumb trails.
+    pub tracks: &'a [ActivityTrack],
+    /// Optional set of node IDs considered offline (dimmed/crossed on the map).
+    pub offline_node_ids: &'a [usize],
+    /// Total links in the mesh (for the HUD link counter).
+    pub total_links: usize,
+    /// When `true`, leaves the interior room background transparent so an uploaded diagram shows through.
+    pub transparent_room_bg: bool,
+    /// Optional selected node ID highlighted in edit mode.
+    pub selected_node_id: Option<usize>,
+}
+
+/// Render the 2D studio floorplan into an opaque RGB [`FrameBuffer`] (for PNG export and desktop UI).
+pub fn render_home_map(
+    fp: &HomeFloorplan,
+    cfg: HomeMapRenderConfig<'_>,
+) -> Result<FrameBuffer, CoreError> {
+    if cfg.width < 320 || cfg.height < 240 {
+        return Err(CoreError::Render(
+            "home map viewport must be at least 320x240 pixels".to_owned(),
+        ));
+    }
+    let mut fb = FrameBuffer::new(cfg.width, cfg.height, tokens::CHASSIS);
+    draw_home_map_onto(&mut fb, fp, cfg);
+    Ok(fb)
+}
+
+/// Render the 2D studio floorplan into an RGBA buffer (with transparent room interior when
+/// `cfg.transparent_room_bg` is `true`, so an uploaded floorplan diagram shines through in the browser).
+pub fn render_home_map_rgba(
+    fp: &HomeFloorplan,
+    cfg: HomeMapRenderConfig<'_>,
+) -> Result<Vec<u8>, CoreError> {
+    if cfg.width < 320 || cfg.height < 240 {
+        return Err(CoreError::Render(
+            "home map viewport must be at least 320x240 pixels".to_owned(),
+        ));
+    }
+    let mut fb = FrameBuffer::new(cfg.width, cfg.height, Rgb8::new(0x0B, 0x0F, 0x16));
+    let marker_bg = Rgb8::new(0x0B, 0x0F, 0x16);
+    draw_home_map_onto(&mut fb, fp, cfg);
+
+    let b = home_map_plot_bounds(fp, cfg.width, cfg.height);
+    let w = cfg.width as usize;
+    let h = cfg.height as usize;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for py in 0..h {
+        let in_plot_y = py as i32 >= b.y && (py as i32) < b.y + b.h;
+        for px in 0..w {
+            let idx = (py * w + px) * 3;
+            let (r, g, bl) = (fb.rgb[idx], fb.rgb[idx + 1], fb.rgb[idx + 2]);
+            let in_plot = in_plot_y && px as i32 >= b.x && (px as i32) < b.x + b.w;
+            let is_empty_bg = cfg.transparent_room_bg
+                && in_plot
+                && r == marker_bg.r
+                && g == marker_bg.g
+                && bl == marker_bg.b;
+            let a = if is_empty_bg { 0u8 } else { 255u8 };
+            rgba.extend_from_slice(&[r, g, bl, a]);
+        }
+    }
+    Ok(rgba)
+}
+
+fn draw_home_map_onto(fb: &mut FrameBuffer, fp: &HomeFloorplan, cfg: HomeMapRenderConfig<'_>) {
+    let lut = PaletteLut::cached(cfg.palette);
+    let accent = match cfg.palette {
+        PaletteKind::RadioLight => tokens::AMBER_ACCENT,
+        PaletteKind::Mono => tokens::TEXT_PRIMARY,
+    };
+    let cyan = match cfg.palette {
+        PaletteKind::RadioLight => Rgb8::new(0x46, 0xC8, 0xE2),
+        PaletteKind::Mono => Rgb8::new(0xD0, 0xD0, 0xD0),
+    };
+    let online_col = match cfg.palette {
+        PaletteKind::RadioLight => Rgb8::new(0x4D, 0xD0, 0x8A),
+        PaletteKind::Mono => Rgb8::new(0xE0, 0xE0, 0xE0),
+    };
+    let border_col = Rgb8::new(0x36, 0x45, 0x5A);
+    let grid_col = Rgb8::new(0x1E, 0x27, 0x34);
+    let wall_col = Rgb8::new(0xC8, 0xC2, 0xB4);
+
+    let b = home_map_plot_bounds(fp, cfg.width, cfg.height);
+    let bg_col = if cfg.transparent_room_bg {
+        Rgb8::new(0x0B, 0x0F, 0x16)
+    } else {
+        Rgb8::new(0x0C, 0x11, 0x19)
+    };
+    fb.fill_rect(b.x, b.y, b.w, b.h, bg_col);
+    fb.stroke_rect(b.x - 1, b.y - 1, b.w + 2, b.h + 2, border_col);
+
+    // 1. Subtle 1-meter grid inside plot (skipped on transparent overlay to keep user image crisp)
+    let hx = fp.room.width_m * 0.5;
+    let hy = fp.room.depth_m * 0.5;
+    if !cfg.transparent_room_bg {
+        let gx0 = (-hx).floor() as i32;
+        let gx1 = hx.ceil() as i32;
+        for gx in gx0..=gx1 {
+            let (px, _) = b.to_px(gx as f32, 0.0);
+            let pi = px.round() as i32;
+            if pi > b.x && pi < b.x + b.w {
+                fb.vline(pi, b.y, b.y + b.h - 1, grid_col);
+            }
+        }
+        let gy0 = (-hy).floor() as i32;
+        let gy1 = hy.ceil() as i32;
+        for gy in gy0..=gy1 {
+            let (_, py) = b.to_px(0.0, gy as f32);
+            let pi = py.round() as i32;
+            if pi > b.y && pi < b.y + b.h {
+                fb.hline(b.x, b.x + b.w - 1, pi, grid_col);
+            }
+        }
+    }
+
+    // 2. Optional layout coverage heatmap layer
+    if let Some(plan) = cfg.coverage {
+        let (cnx, cny) = plan.size;
+        let cw = fp.room.width_m / cnx.max(1) as f32;
+        let ch = fp.room.depth_m / cny.max(1) as f32;
+        for iy in 0..cny {
+            let wy0 = -hy + iy as f32 * ch;
+            let wy1 = wy0 + ch;
+            for ix in 0..cnx {
+                let wx0 = -hx + ix as f32 * cw;
+                let wx1 = wx0 + cw;
+                let cov = plan.found[iy * cnx + ix];
+                let (col, alpha) = if cov >= CLEAR {
+                    (Rgb8::new(0x2D, 0x8A, 0x62), 0.34)
+                } else if cov >= PARTIAL {
+                    (Rgb8::new(0xC2, 0x9B, 0x38), 0.30)
+                } else {
+                    (Rgb8::new(0x8C, 0x38, 0x38), 0.30)
+                };
+                let (p0x, p0y) = b.to_px(wx0, wy1);
+                let (p1x, p1y) = b.to_px(wx1, wy0);
+                fb.fill_rect_alpha(
+                    p0x.round() as i32,
+                    p0y.round() as i32,
+                    (p1x - p0x).round().max(1.0) as i32,
+                    (p1y - p0y).round().max(1.0) as i32,
+                    col,
+                    alpha,
+                );
+            }
+        }
+    }
+
+    // 3. Optional RTI attenuation field overlay
+    if let Some(recon) = cfg.recon {
+        let norm_max = recon.max_value.max(1.5);
+        let cw = fp.room.width_m / recon.nx.max(1) as f32;
+        let ch = fp.room.depth_m / recon.ny.max(1) as f32;
+        for iy in 0..recon.ny {
+            let wy0 = -hy + iy as f32 * ch;
+            let wy1 = wy0 + ch;
+            for ix in 0..recon.nx {
+                let v = (recon.field[iy * recon.nx + ix] / norm_max).clamp(0.0, 1.0);
+                if v < 0.14 {
+                    continue;
+                }
+                let wx0 = -hx + ix as f32 * cw;
+                let wx1 = wx0 + cw;
+                let (p0x, p0y) = b.to_px(wx0, wy1);
+                let (p1x, p1y) = b.to_px(wx1, wy0);
+                fb.fill_rect_alpha(
+                    p0x.round() as i32,
+                    p0y.round() as i32,
+                    (p1x - p0x).round().max(1.0) as i32,
+                    (p1y - p0y).round().max(1.0) as i32,
+                    lut.sample(v),
+                    (v * 0.72).min(0.76),
+                );
+            }
+        }
+    }
+
+    // 4. Named zones & hatched blind spots outside the ring
+    for z in &fp.zones {
+        let (p0x, p0y) = b.to_px(z.x_min, z.y_max);
+        let (p1x, p1y) = b.to_px(z.x_max, z.y_min);
+        let (x0, y0) = (p0x.round() as i32, p0y.round() as i32);
+        let (rw, rh) = (
+            (p1x - p0x).round().max(1.0) as i32,
+            (p1y - p0y).round().max(1.0) as i32,
+        );
+        if z.outside_ring {
+            fb.fill_rect_alpha(x0, y0, rw, rh, Rgb8::new(0x1E, 0x22, 0x2A), 0.55);
+            // Diagonal hatch indicating blind area outside sensor ring
+            let mut sx = -rh;
+            while sx < rw {
+                let xa = (x0 + sx).max(x0);
+                let ya = y0 + (xa - (x0 + sx));
+                let xb = (x0 + sx + rh).min(x0 + rw - 1);
+                let yb = y0 + (xb - (x0 + sx));
+                if xa < xb && ya >= y0 && yb < y0 + rh {
+                    fb.draw_line_aa(
+                        xa as f32,
+                        ya as f32,
+                        xb as f32,
+                        yb as f32,
+                        1.0,
+                        Rgb8::new(0x52, 0x5B, 0x6A),
+                        0.55,
+                    );
+                }
+                sx += 12;
+            }
+        }
+        fb.stroke_rect(
+            x0,
+            y0,
+            rw,
+            rh,
+            if z.outside_ring {
+                Rgb8::new(0x6E, 0x76, 0x86)
+            } else {
+                Rgb8::new(0x2F, 0x3C, 0x4E)
+            },
+        );
+        let (cx, cy) = z.center();
+        let (lx, ly) = b.to_px(cx, cy);
+        let label_col = if z.outside_ring {
+            Rgb8::new(0xC6, 0xBC, 0xA8)
+        } else {
+            Rgb8::new(0x9A, 0xA6, 0xB8)
+        };
+        let label = if z.outside_ring {
+            z.name.to_uppercase()
+        } else {
+            z.name.clone()
+        };
+        let est_w = label.len() as f32 * 5.2;
+        fb.draw_text_aa(
+            (lx - est_w * 0.5).max(b.x as f32 + 4.0),
+            (ly - 4.0).clamp(b.y as f32 + 4.0, (b.y + b.h - 14) as f32),
+            &label,
+            8.4,
+            1.02,
+            label_col,
+            0.88,
+        );
+    }
+
+    // 5. Outer room boundary and interior walls
+    let (rx0, ry0) = b.to_px(-hx, hy);
+    let (rx1, ry1) = b.to_px(hx, -hy);
+    fb.stroke_rect(
+        rx0.round() as i32,
+        ry0.round() as i32,
+        (rx1 - rx0).round().max(1.0) as i32,
+        (ry1 - ry0).round().max(1.0) as i32,
+        wall_col,
+    );
+    for w in &fp.walls {
+        let (x0, y0) = b.to_px(w.x1, w.y1);
+        let (x1, y1) = b.to_px(w.x2, w.y2);
+        fb.draw_line_aa(x0, y0, x1, y1, 2.6, wall_col, 0.92);
+    }
+
+    // 6. Fading motion trail breadcrumbs up to `cfg.at_ms`
+    let now_ms = cfg.at_ms.unwrap_or(u64::MAX);
+    for track in cfg.tracks {
+        let trail: Vec<&TrackPoint> = track
+            .points
+            .iter()
+            .filter(|p| p.ts_ms <= now_ms && now_ms.saturating_sub(p.ts_ms) <= 14_000)
+            .collect();
+        for pair in trail.windows(2) {
+            let age = now_ms.saturating_sub(pair[1].ts_ms) as f32 / 14_000.0;
+            let alpha = (1.0 - age).clamp(0.18, 0.85);
+            let (x0, y0) = b.to_px(pair[0].x_m, pair[0].y_m);
+            let (x1, y1) = b.to_px(pair[1].x_m, pair[1].y_m);
+            fb.draw_line_aa(x0, y0, x1, y1, 1.8, cyan, alpha);
+        }
+        for p in &trail {
+            let age = now_ms.saturating_sub(p.ts_ms) as f32 / 14_000.0;
+            let alpha = (1.0 - age).clamp(0.22, 0.90);
+            let (px, py) = b.to_px(p.x_m, p.y_m);
+            fb.fill_circle_aa(px, py, 2.5, cyan, alpha);
+        }
+    }
+
+    // 7. Active hotspots with uncalibrated uncertainty rings
+    if let Some(recon) = cfg.recon {
+        for (idx, hs) in recon.hotspots.iter().enumerate() {
+            let (px, py) = b.to_px(hs.x_m, hs.y_m);
+            let r_px = (hs.uncertainty_radius_m * b.scale).clamp(10.0, 120.0);
+            fb.draw_circle_ring_aa(px, py, r_px, 1.6, accent, 0.94);
+            fb.fill_circle_aa(px, py, 5.5, accent, 0.98);
+            let tag = format!("#{} {:.1}dB (UNCAL)", idx + 1, hs.peak_attenuation);
+            fb.draw_text_aa(
+                px + 8.0,
+                (py - 12.0).max(b.y as f32 + 4.0),
+                &tag,
+                8.5,
+                1.05,
+                accent,
+                0.96,
+            );
+        }
+    }
+
+    // 8. Sensor nodes (green online vs dimmed/crossed offline)
+    for n in &fp.nodes {
+        let (px, py) = b.to_px(n.x_m, n.y_m);
+        let offline = cfg.offline_node_ids.contains(&n.id);
+        let selected = cfg.selected_node_id == Some(n.id);
+        if selected {
+            fb.draw_circle_ring_aa(px, py, 10.5, 1.8, accent, 0.95);
+        }
+        if offline {
+            let dim = Rgb8::new(0xA8, 0x4E, 0x4E);
+            fb.draw_circle_ring_aa(px, py, 6.0, 1.5, dim, 0.92);
+            fb.draw_line_aa(px - 5.0, py - 5.0, px + 5.0, py + 5.0, 1.5, dim, 0.95);
+            fb.draw_line_aa(px - 5.0, py + 5.0, px + 5.0, py - 5.0, 1.5, dim, 0.95);
+        } else {
+            fb.fill_circle_aa(px, py, 5.0, online_col, 0.96);
+            fb.draw_circle_ring_aa(px, py, 6.0, 1.0, Rgb8::new(0x0B, 0x0F, 0x16), 0.85);
+        }
+        fb.draw_text_aa(
+            px + 7.0,
+            py - 3.0,
+            &format!("N{}", n.id),
+            7.8,
+            1.0,
+            if offline {
+                Rgb8::new(0xD8, 0x86, 0x86)
+            } else {
+                tokens::TEXT_PRIMARY
+            },
+            0.9,
+        );
+    }
+
+    // 9. Studio header & footer chrome
+    fb.fill_rect(0, 0, cfg.width as i32, 38, tokens::BAR_BG);
+    fb.hline(0, cfg.width as i32 - 1, 38, border_col);
+    let badge = cfg.source.badge();
+    let badge_w = (badge.len() as i32 * 7 + 16).max(66);
+    fb.fill_rounded_rect_aa(
+        12,
+        9,
+        badge_w,
+        20,
+        4.0,
+        Rgb8::new(0x28, 0x22, 0x17),
+        0.95,
+        Some((accent, 0.85)),
+    );
+    fb.draw_text_aa(20.0, 14.5, badge, 8.6, 1.15, accent, 0.98);
+    let clock = cfg.at_ms.map_or_else(
+        || "PLANNING".to_owned(),
+        |ms| {
+            format!(
+                "T+{:02}:{:02}.{}",
+                ms / 60_000,
+                (ms % 60_000) / 1_000,
+                (ms % 1_000) / 100
+            )
+        },
+    );
+    let online = cfg.recon.map_or(cfg.total_links, |r| r.online_links);
+    let header = format!(
+        "{}  ·  {}  ·  {}/{} LINKS",
+        fp.name.to_uppercase(),
+        clock,
+        online,
+        cfg.total_links
+    );
+    fb.draw_text_aa(
+        (20 + badge_w) as f32,
+        14.0,
+        &header,
+        9.4,
+        1.1,
+        tokens::TEXT_PRIMARY,
+        0.95,
+    );
+
+    fb.fill_rect(
+        0,
+        cfg.height as i32 - 28,
+        cfg.width as i32,
+        28,
+        tokens::BAR_BG,
+    );
+    fb.hline(0, cfg.width as i32 - 1, cfg.height as i32 - 28, border_col);
+    fb.draw_text_aa(
+        14.0,
+        cfg.height as f32 - 18.0,
+        "RF ATTENUATION SHADOWS ONLY · UNCALIBRATED RINGS · NO MOTION != EMPTY ROOM",
+        8.2,
+        1.05,
+        tokens::TEXT_MUTED,
+        0.9,
+    );
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::rti::RtiHotspot;
+
+    #[test]
+    fn floorplan_json_roundtrip_and_bounds() {
+        let fp = HomePreset::RanchHome.floorplan();
+        let json = home_floorplan_to_json(&fp);
+        let parsed = parse_home_floorplan_json(&json).unwrap();
+        assert_eq!(parsed.name, fp.name);
+        assert_eq!(parsed.nodes.len(), fp.nodes.len());
+        assert_eq!(parsed.zones.len(), fp.zones.len());
+        assert_eq!(parsed.walls.len(), fp.walls.len());
+        assert_eq!(parsed.zone_name_at(0.2, 2.2), "Front Window");
+        assert_eq!(parsed.zone_name_at(0.2, 3.5), "Porch (outside ring)");
+
+        // Bounds reject oversized rooms.
+        assert!(parse_home_floorplan_json(&json.replace("8.00", "99.00")).is_err());
+    }
+
+    #[test]
+    fn activity_timeline_extracts_crossing_linger_and_degraded_coverage() {
+        let fp = HomePreset::RanchHome.floorplan();
+        let hs = |x_m, y_m, peak| RtiHotspot {
+            x_m,
+            y_m,
+            peak_attenuation: peak,
+            uncertainty_radius_m: 0.45,
+            behind_wall: y_m > 0.2,
+        };
+        let frame = |ms, hotspots: Vec<RtiHotspot>, online_links| RtiReconstruction {
+            source: SourceKind::Synthetic,
+            nx: 36,
+            ny: 30,
+            field: vec![0.0; 36 * 30],
+            posterior_std: vec![0.1; 36 * 30],
+            link_deltas_db: vec![0.0; 66],
+            hotspots,
+            max_value: 2.5,
+            alert_threshold: 0.72,
+            online_links,
+            log_ts_ms: Some(ms),
+        };
+        let frames = vec![
+            frame(1_000, vec![hs(-2.2, -1.5, 2.0)], 66),
+            frame(2_500, vec![hs(0.2, 0.4, 2.1)], 66),
+            frame(4_000, vec![hs(0.4, 2.1, 2.0)], 66),
+            frame(10_000, vec![hs(0.5, 2.2, 2.2)], 66),
+            frame(11_000, vec![hs(0.5, 2.2, 2.2)], 50),
+        ];
+        let tl = extract_activity_timeline(&fp, &frames, 66);
+        assert!(
+            tl.events
+                .iter()
+                .any(|e| matches!(e, ActivityEvent::ZoneEntered { .. }))
+        );
+        assert!(tl.events.iter().any(
+            |e| matches!(e, ActivityEvent::ZoneCrossed { to_zone, .. } if to_zone == "Front Window")
+        ));
+        assert!(tl.events.iter().any(
+            |e| matches!(e, ActivityEvent::ZoneLingered { zone, .. } if zone == "Front Window")
+        ));
+        assert!(
+            tl.events
+                .iter()
+                .any(|e| matches!(e, ActivityEvent::CoverageDegraded { .. }))
+        );
+        let log = format_activity_log(&tl);
+        assert!(
+            log.contains("Front Window") && log.contains("never")
+                || log.contains("No motion != empty room")
+        );
+        let json = activity_events_to_json(&tl);
+        assert!(json.starts_with('[') && json.ends_with(']'));
+
+        // Render both opaque RGB PNG and transparent-room RGBA overlay.
+        let fb = render_home_map(
+            &fp,
+            HomeMapRenderConfig {
+                width: 800,
+                height: 600,
+                palette: PaletteKind::RadioLight,
+                source: SourceKind::Synthetic,
+                at_ms: Some(4_000),
+                recon: Some(&frames[2]),
+                coverage: None,
+                tracks: &tl.tracks,
+                offline_node_ids: &[8],
+                total_links: 66,
+                transparent_room_bg: false,
+                selected_node_id: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(&fb.to_png_bytes()[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let rgba = render_home_map_rgba(
+            &fp,
+            HomeMapRenderConfig {
+                width: 800,
+                height: 600,
+                palette: PaletteKind::RadioLight,
+                source: SourceKind::Synthetic,
+                at_ms: Some(4_000),
+                recon: None,
+                coverage: None,
+                tracks: &[],
+                offline_node_ids: &[],
+                total_links: 66,
+                transparent_room_bg: true,
+                selected_node_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(rgba.len(), 800 * 600 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0));
+    }
+}

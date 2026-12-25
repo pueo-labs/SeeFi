@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use seefi_core::array_phase::audit_phase_csv;
 use seefi_core::case_file::Case;
+use seefi_core::case_home::{HomeCase, generate_front_window_mesh_csv};
 use seefi_core::csi::MotionVerdict;
 use seefi_core::csi_bench::{
     CsiFreeze, CsiQualifier, CsiSessionHeader, CsiSessionWriter, PrimaryDetector,
@@ -30,7 +31,13 @@ use seefi_core::field_people::{Dataset, PeopleTest, parse_positions_cm};
 use seefi_core::field_rti::{FieldConfig, FieldRti, parse_link_frames, parse_scenes};
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_bench::{measure_cw, measure_disconnect, measure_linearity};
-use seefi_core::home_test::{HomeTestSeal, create_seal, score_sealed_frames};
+use seefi_core::home_map::{
+    HomeMapRenderConfig, HomePreset, activity_events_to_json, extract_activity_timeline,
+    format_activity_log, home_floorplan_to_json, parse_home_floorplan_json, render_home_map,
+};
+use seefi_core::home_test::{
+    HomeTestSeal, create_seal, parse_and_validate_receipt, score_sealed_frames,
+};
 use seefi_core::kraken_doa::{
     KrakenBearing, format_kraken_row, parse_kraken_row, triangulate_kraken,
 };
@@ -52,6 +59,11 @@ use seefi_core::rti_ingest::{
 };
 use seefi_core::rti_soak::{SoakAuditor, SoakConfig, SoakReport};
 use seefi_core::sha256::sha256_hex;
+use seefi_core::wifi_advice::{
+    analyze_home_wifi, format_home_wifi_report, home_wifi_report_json, render_home_wifi_png,
+    synthetic_home_wifi_scan,
+};
+use seefi_core::wifi_scan::scan_live_os_wifi;
 
 use crate::parse_flag_value;
 
@@ -1508,5 +1520,191 @@ pub fn cmd_case(args: &[String]) -> CmdResult {
     create_parent(Path::new(out))?;
     fs::write(out, image.to_png_bytes()).map_err(|e| format!("failed to write {out}: {e}"))?;
     println!("wrote {out} (source=SYNTHETIC, staged for the case)");
+    Ok(())
+}
+
+/// `home-wifi [--synthetic] [--json] [--out <PNG>]`
+pub fn cmd_home_wifi(args: &[String]) -> CmdResult {
+    let use_synth = args.iter().any(|a| a == "--synthetic");
+    let as_json = args.iter().any(|a| a == "--json");
+    let obs = if use_synth {
+        synthetic_home_wifi_scan()
+    } else {
+        let salt = unix_now()?.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        scan_live_os_wifi(salt, false).map_err(text)?.1
+    };
+    let report = analyze_home_wifi(&obs);
+    if as_json {
+        print!("{}", home_wifi_report_json(&report));
+    } else {
+        print!("{}", format_home_wifi_report(&report));
+    }
+    if let Some(out) = parse_flag_value(args, "--out") {
+        let png = render_home_wifi_png(
+            &report,
+            1000,
+            620,
+            seefi_core::palette::PaletteKind::RadioLight,
+        )
+        .map_err(text)?;
+        create_parent(Path::new(out))?;
+        fs::write(out, &png).map_err(|e| format!("failed to write {out}: {e}"))?;
+        println!(
+            "wrote {out} ({} bytes, source={})",
+            png.len(),
+            if use_synth { "SYNTHETIC" } else { "LIVE" }
+        );
+    }
+    Ok(())
+}
+
+/// `room-demo [--preset ranch-home|apartment|lab-room] --mesh-out <CSV> --room-out <JSON>`
+pub fn cmd_room_demo(args: &[String]) -> CmdResult {
+    let preset_name = parse_flag_value(args, "--preset").unwrap_or("ranch-home");
+    let preset = HomePreset::from_id(preset_name).ok_or_else(|| {
+        format!("unknown --preset '{preset_name}' (use ranch-home, apartment, or lab-room)")
+    })?;
+    let fp = preset.floorplan();
+    let mesh_out = required(args, "--mesh-out")?;
+    let room_out = required(args, "--room-out")?;
+    let csv = generate_front_window_mesh_csv().map_err(text)?;
+    let room_json = home_floorplan_to_json(&fp);
+    create_parent(Path::new(mesh_out))?;
+    create_parent(Path::new(room_out))?;
+    fs::write(mesh_out, csv.as_bytes()).map_err(text)?;
+    fs::write(room_out, room_json.as_bytes()).map_err(text)?;
+    println!(
+        "wrote synthetic {} demo -> {mesh_out} ({} lines) and {room_out}",
+        preset.id(),
+        csv.lines().count()
+    );
+    println!("Try: seefi-ui --live-rti {mesh_out} --room {room_out}");
+    println!("Or:  seefi room-replay {mesh_out} --room {room_out} --out summary.png");
+    Ok(())
+}
+
+/// `room-replay <MESH_CSV> [--room <JSON>] [--out <PNG>] [--json]`
+pub fn cmd_room_replay(args: &[String]) -> CmdResult {
+    let mesh_path = positionals(args)
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing <MESH_CSV> path".to_owned())?;
+    let fp = match parse_flag_value(args, "--room") {
+        Some(path) => parse_home_floorplan_json(&read_text(Path::new(path))?).map_err(text)?,
+        None => HomePreset::RanchHome.floorplan(),
+    };
+    let solver =
+        RtiSolver::build(fp.room, fp.nodes.clone(), 36, 30, 0.14, 0.85, 0.22).map_err(text)?;
+    let total_links = solver.links.len();
+    let mut tracker = seefi_core::rti_ingest::RtiMeshTracker::new(solver, 5, 2_500);
+    let mut frames = Vec::new();
+    let mut since = 0usize;
+    let file = File::open(&mesh_path)
+        .map_err(|e| format!("failed to open {}: {e}", mesh_path.display()))?;
+    for_each_rti_packet(BufReader::new(file), |pkt| {
+        if tracker.push_packet(pkt).is_some() {
+            since += 1;
+            if tracker.is_calibrated()
+                && since >= total_links.max(1)
+                && let Some(recon) = tracker.reconstruct_now(SourceKind::Replay)?
+            {
+                frames.push(recon);
+                since = 0;
+            }
+        }
+        Ok(true)
+    })
+    .map_err(text)?;
+    if tracker.is_calibrated()
+        && (since > 0 || frames.is_empty())
+        && let Some(recon) = tracker.reconstruct_now(SourceKind::Replay).map_err(text)?
+    {
+        frames.push(recon);
+    }
+    let activity = extract_activity_timeline(&fp, &frames, total_links);
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", activity_events_to_json(&activity));
+    } else {
+        print!("{}", format_activity_log(&activity));
+    }
+    if let Some(out) = parse_flag_value(args, "--out") {
+        let last = frames.last();
+        let fb = render_home_map(
+            &fp,
+            HomeMapRenderConfig {
+                width: 1200,
+                height: 800,
+                palette: seefi_core::palette::PaletteKind::RadioLight,
+                source: SourceKind::Replay,
+                at_ms: last.and_then(|r| r.log_ts_ms),
+                recon: last,
+                coverage: None,
+                tracks: &activity.tracks,
+                offline_node_ids: &[],
+                total_links,
+                transparent_room_bg: false,
+                selected_node_id: None,
+            },
+        )
+        .map_err(text)?;
+        create_parent(Path::new(out))?;
+        fs::write(out, fb.to_png_bytes()).map_err(text)?;
+        println!("wrote {out} ({} frame(s) replayed)", frames.len());
+    }
+    Ok(())
+}
+
+/// `verify-home`: deterministic check of Home Map, Case 002, Home Wi-Fi, ESPectre V8 & home-test.
+pub fn run_verify_home() -> CmdResult {
+    let case = HomeCase::open().map_err(text)?;
+    if case.scenario.frames.len() < 45 || case.scenario.activity.events.is_empty() {
+        return Err("Case 002 scenario produced too few frames or events".to_owned());
+    }
+    let wifi = analyze_home_wifi(&synthetic_home_wifi_scan());
+    if wifi.best_24_channel != 11 {
+        return Err(format!(
+            "home-wifi expected ch 11 recommendation, got {}",
+            wifi.best_24_channel
+        ));
+    }
+    // Check ESPectre V8 framing parser & device_id drop.
+    let wire = seefi_core::espectre::encode_test_espectre_packet(
+        7,
+        0xCAFE_BABE_1234_5678,
+        1_200_000,
+        6,
+        &[(3, 4), (5, 12)],
+    );
+    let mut seen = 0usize;
+    seefi_core::espectre::stream_espectre_frames(BufReader::new(wire.as_slice()), 1, |_, _| {
+        seen += 1;
+        Ok(())
+    })
+    .map_err(text)?;
+    if seen != 1 {
+        return Err("ESPectre V8 parser failed verification".to_owned());
+    }
+    // Check home-test seal & strict privacy receipt validation.
+    let rec = b"verify-home-rec";
+    let lbl = b"start_s,end_s,label\n0,10,empty\n";
+    let seal = create_seal(rec, lbl, "esp32-s3", "2.4GHz", true).map_err(text)?;
+    let seal_json = seal.to_json();
+    let parsed_seal = HomeTestSeal::from_json(&seal_json).map_err(text)?;
+    let bank = generate_synthetic_csi_bank().map_err(text)?;
+    let receipt = score_sealed_frames(
+        &parsed_seal,
+        seal_json.as_bytes(),
+        rec,
+        lbl,
+        &bank.day1_calibration[0].frames,
+    )
+    .map_err(text)?;
+    let _ = parse_and_validate_receipt(&receipt.to_json()).map_err(text)?;
+    println!(
+        "PASS: Home Floorplan Studio verified (case002_frames={}, events={}, wifi_24_pick=ch{}, espectre_v8=OK, home_test_receipt=OK)",
+        case.scenario.frames.len(),
+        case.scenario.activity.events.len(),
+        wifi.best_24_channel
+    );
     Ok(())
 }
