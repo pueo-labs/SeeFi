@@ -558,6 +558,11 @@ impl HomeSession {
 
     /// Add a sensor node at `(x_m, y_m)`. Returns its assigned ID.
     pub fn add_node(&mut self, x_m: f32, y_m: f32) -> Result<usize, CoreError> {
+        if !x_m.is_finite() || !y_m.is_finite() {
+            return Err(CoreError::Format(
+                "node coordinates must be finite".to_owned(),
+            ));
+        }
         if self.floorplan.nodes.len() >= 32 {
             return Err(CoreError::Format(
                 "a floorplan can have at most 32 nodes".to_owned(),
@@ -585,6 +590,9 @@ impl HomeSession {
 
     /// Move an existing sensor node.
     pub fn move_node(&mut self, id: usize, x_m: f32, y_m: f32) {
+        if !x_m.is_finite() || !y_m.is_finite() {
+            return;
+        }
         let hx = self.floorplan.room.width_m * 0.5;
         let hy = self.floorplan.room.depth_m * 0.5;
         if let Some(n) = self.floorplan.nodes.iter_mut().find(|n| n.id == id) {
@@ -619,12 +627,18 @@ impl HomeSession {
         y1: f32,
         outside_ring: bool,
     ) -> Result<(), CoreError> {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return Err(CoreError::Format(
+                "zone coordinates must be finite".to_owned(),
+            ));
+        }
         if self.floorplan.zones.len() >= MAX_FLOORPLAN_ZONES {
             return Err(CoreError::Format(format!(
                 "a floorplan can have at most {MAX_FLOORPLAN_ZONES} zones"
             )));
         }
-        let clean: String = name.trim().chars().take(36).collect();
+        let stripped: String = name.chars().filter(|c| !c.is_control()).collect();
+        let clean: String = stripped.trim().chars().take(36).collect();
         if clean.is_empty() {
             return Err(CoreError::Format("zone name cannot be empty".to_owned()));
         }
@@ -641,6 +655,11 @@ impl HomeSession {
 
     /// Add an interior wall segment.
     pub fn add_wall(&mut self, x1: f32, y1: f32, x2: f32, y2: f32) -> Result<(), CoreError> {
+        if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+            return Err(CoreError::Format(
+                "wall coordinates must be finite".to_owned(),
+            ));
+        }
         if self.floorplan.walls.len() >= MAX_FLOORPLAN_WALLS {
             return Err(CoreError::Format(format!(
                 "a floorplan can have at most {MAX_FLOORPLAN_WALLS} walls"
@@ -1283,7 +1302,11 @@ pub mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn seefi_home_add_zone() -> u32 {
         run(|p| {
-            let raw = String::from_utf8(std::mem::take(&mut p.input))
+            let bytes = std::mem::take(&mut p.input);
+            if bytes.len() > 256 * 1024 {
+                return Err(CoreError::Format("input exceeds 256 KiB limit".to_owned()));
+            }
+            let raw = String::from_utf8(bytes)
                 .map_err(|_| CoreError::Format("zone text is not UTF-8".to_owned()))?;
             let parts: Vec<&str> = raw.split('|').collect();
             if parts.len() < 6 {
@@ -1422,7 +1445,11 @@ pub mod exports {
         outside: u32,
     ) -> u32 {
         run(|p| {
-            let name = String::from_utf8(std::mem::take(&mut p.input))
+            let bytes = std::mem::take(&mut p.input);
+            if bytes.len() > 256 * 1024 {
+                return Err(CoreError::Format("input exceeds 256 KiB limit".to_owned()));
+            }
+            let name = String::from_utf8(bytes)
                 .map_err(|_| CoreError::Format("zone name is not UTF-8".to_owned()))?;
             let h = home(p)?;
             let b = home_map_plot_bounds(&h.floorplan, width, height);
@@ -1484,7 +1511,11 @@ pub mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn seefi_home_simulate_walkby(speed_mps: f32, lighter: u32) -> u32 {
         run(|p| {
-            let raw = String::from_utf8(std::mem::take(&mut p.input))
+            let bytes = std::mem::take(&mut p.input);
+            if bytes.len() > 256 * 1024 {
+                return Err(CoreError::Format("input exceeds 256 KiB limit".to_owned()));
+            }
+            let raw = String::from_utf8(bytes)
                 .map_err(|_| CoreError::Format("waypoints are not UTF-8".to_owned()))?;
             let mut parts = raw.split(';').filter(|s| !s.trim().is_empty());
             let dims = parts
@@ -1503,6 +1534,11 @@ pub mod exports {
             let b = home_map_plot_bounds(&h.floorplan, width, height);
             let mut pts = Vec::new();
             for pair in parts {
+                if pts.len() >= 64 {
+                    return Err(CoreError::Format(
+                        "a walk-by path can have at most 64 waypoints".to_owned(),
+                    ));
+                }
                 let mut it = pair.split(',');
                 let px: f32 = it
                     .next()
@@ -1620,7 +1656,11 @@ pub mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn seefi_home_simulate_multi_walkby() -> u32 {
         run(|p| {
-            let raw = String::from_utf8(std::mem::take(&mut p.input))
+            let bytes = std::mem::take(&mut p.input);
+            if bytes.len() > 256 * 1024 {
+                return Err(CoreError::Format("input exceeds 256 KiB limit".to_owned()));
+            }
+            let raw = String::from_utf8(bytes)
                 .map_err(|_| CoreError::Format("paths are not UTF-8".to_owned()))?;
             let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
             let dims = lines
@@ -1655,6 +1695,11 @@ pub mod exports {
                 let lighter_profile = mit.next().is_some_and(|s| s.trim() == "1");
                 let mut waypoints = Vec::new();
                 for pair in segs {
+                    if waypoints.len() >= 64 {
+                        return Err(CoreError::Format(
+                            "a walk-by path can have at most 64 waypoints".to_owned(),
+                        ));
+                    }
                     let mut pit = pair.split(',');
                     let px: f32 = pit
                         .next()

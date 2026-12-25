@@ -109,4 +109,4 @@ These are replays of other people's recordings. No hardware has been qualified. 
 
 > **Provided "as is" for education, science and hobby radio** (MIT OR Apache-2.0). **Not for life safety, medical or vital-sign monitoring, intrusion or security alarms, emergency response, or covert or non-consensual surveillance.** Use live sensing only in spaces you own or where everyone has agreed, and follow local radio and privacy law. Never connect a transmitter directly to a receiver without enough attenuation (keep a HackRF input at or below `-5 dBm`). The full terms are in [legal and responsible use](docs/legal-and-responsible-use.md).
 
-**Status:** `v0.14.0`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.
+**Status:** `v0.14.1`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.

@@ -23,6 +23,12 @@ pub const MAX_NPZ_FILE_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_NPZ_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of frames decoded from one `.npz` file.
 pub const MAX_NPZ_FRAMES: usize = 500_000;
+/// Maximum number of ZIP Central Directory entries allowed in an `.npz` archive.
+pub const MAX_ZIP_ENTRIES: usize = 1_024;
+/// Maximum combined uncompressed bytes extracted from one `.npz` archive (128 MiB).
+pub const MAX_NPZ_TOTAL_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum subcarrier count per frame decoded from `csi_data.npy`.
+pub const MAX_NPZ_SUBCARRIERS: usize = 2_048;
 
 /// Supported NumPy scalar data types for CSI and timestamp arrays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,9 +146,15 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
         }
     }
 
-    let mut out = Vec::new();
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_unpacked = 0usize;
     if let Some(eocd) = eocd_off {
         let count = usize::from(read_u16_le(bytes, eocd + 10)?);
+        if count > MAX_ZIP_ENTRIES {
+            return Err(bad(format!(
+                "archive declares {count} entries (exceeds {MAX_ZIP_ENTRIES} limit)"
+            )));
+        }
         let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
         let cd_off = read_u32_le(bytes, eocd + 16)? as usize;
         let cd_end = cd_off
@@ -153,27 +165,59 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
         }
         let mut cur = cd_off;
         for _ in 0..count {
-            if bytes.get(cur..cur + 4) != Some(b"PK\x01\x02") {
+            if bytes.get(cur..cur.saturating_add(4)) != Some(b"PK\x01\x02") {
                 return Err(bad("bad central directory entry signature"));
             }
-            let method = read_u16_le(bytes, cur + 10)?;
-            let expected_crc = read_u32_le(bytes, cur + 16)?;
-            let comp_size = read_u32_le(bytes, cur + 20)? as usize;
-            let uncomp_size = read_u32_le(bytes, cur + 24)? as usize;
-            let name_len = usize::from(read_u16_le(bytes, cur + 28)?);
-            let extra_len = usize::from(read_u16_le(bytes, cur + 30)?);
-            let comment_len = usize::from(read_u16_le(bytes, cur + 32)?);
-            let local_off = read_u32_le(bytes, cur + 42)? as usize;
-            let name_end = cur + 46 + name_len;
+            let method = read_u16_le(
+                bytes,
+                cur.checked_add(10).ok_or_else(|| bad("offset overflow"))?,
+            )?;
+            let expected_crc = read_u32_le(
+                bytes,
+                cur.checked_add(16).ok_or_else(|| bad("offset overflow"))?,
+            )?;
+            let comp_size = read_u32_le(
+                bytes,
+                cur.checked_add(20).ok_or_else(|| bad("offset overflow"))?,
+            )? as usize;
+            let uncomp_size = read_u32_le(
+                bytes,
+                cur.checked_add(24).ok_or_else(|| bad("offset overflow"))?,
+            )? as usize;
+            let name_len = usize::from(read_u16_le(
+                bytes,
+                cur.checked_add(28).ok_or_else(|| bad("offset overflow"))?,
+            )?);
+            let extra_len = usize::from(read_u16_le(
+                bytes,
+                cur.checked_add(30).ok_or_else(|| bad("offset overflow"))?,
+            )?);
+            let comment_len = usize::from(read_u16_le(
+                bytes,
+                cur.checked_add(32).ok_or_else(|| bad("offset overflow"))?,
+            )?);
+            let local_off = read_u32_le(
+                bytes,
+                cur.checked_add(42).ok_or_else(|| bad("offset overflow"))?,
+            )? as usize;
+            let name_start = cur
+                .checked_add(46)
+                .ok_or_else(|| bad("central directory name offset overflow"))?;
+            let name_end = name_start
+                .checked_add(name_len)
+                .ok_or_else(|| bad("central directory name length overflow"))?;
             let name = std::str::from_utf8(
                 bytes
-                    .get(cur + 46..name_end)
+                    .get(name_start..name_end)
                     .ok_or_else(|| bad("truncated entry name"))?,
             )
             .map_err(|_| bad("non-UTF-8 ZIP entry name"))?;
-            cur = name_end + extra_len + comment_len;
+            cur = name_end
+                .checked_add(extra_len)
+                .and_then(|v| v.checked_add(comment_len))
+                .ok_or_else(|| bad("central directory record advance overflow"))?;
 
-            if !wanted.contains(&name) {
+            if !wanted.contains(&name) || out.iter().any(|(n, _)| n == name) {
                 continue;
             }
             if uncomp_size > MAX_NPZ_ENTRY_BYTES {
@@ -181,12 +225,26 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
                     "entry '{name}' claims {uncomp_size} bytes (exceeds 64 MiB limit)"
                 )));
             }
-            if bytes.get(local_off..local_off + 4) != Some(b"PK\x03\x04") {
+            if bytes.get(local_off..local_off.saturating_add(4)) != Some(b"PK\x03\x04") {
                 return Err(bad("bad local file header signature"));
             }
-            let l_name_len = usize::from(read_u16_le(bytes, local_off + 26)?);
-            let l_extra_len = usize::from(read_u16_le(bytes, local_off + 28)?);
-            let data_start = local_off + 30 + l_name_len + l_extra_len;
+            let l_name_len = usize::from(read_u16_le(
+                bytes,
+                local_off
+                    .checked_add(26)
+                    .ok_or_else(|| bad("offset overflow"))?,
+            )?);
+            let l_extra_len = usize::from(read_u16_le(
+                bytes,
+                local_off
+                    .checked_add(28)
+                    .ok_or_else(|| bad("offset overflow"))?,
+            )?);
+            let data_start = local_off
+                .checked_add(30)
+                .and_then(|v| v.checked_add(l_name_len))
+                .and_then(|v| v.checked_add(l_extra_len))
+                .ok_or_else(|| bad("local data offset overflow"))?;
             let data_end = data_start
                 .checked_add(comp_size)
                 .ok_or_else(|| bad("entry length overflow"))?;
@@ -194,30 +252,67 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
                 .get(data_start..data_end)
                 .ok_or_else(|| bad("truncated ZIP entry payload"))?;
             let unpacked = unpack_entry(method, payload, uncomp_size, expected_crc, name)?;
+            total_unpacked = total_unpacked
+                .checked_add(unpacked.len())
+                .filter(|&t| t <= MAX_NPZ_TOTAL_UNCOMPRESSED_BYTES)
+                .ok_or_else(|| bad("combined uncompressed entries exceed 128 MiB limit"))?;
             out.push((name.to_owned(), unpacked));
         }
     } else {
         // Fallback: walk sequential local file headers (for streams without EOCD).
         let mut cur = 0usize;
-        while bytes.get(cur..cur + 4) == Some(b"PK\x03\x04") {
-            let method = read_u16_le(bytes, cur + 8)?;
-            let expected_crc = read_u32_le(bytes, cur + 14)?;
-            let comp_size = read_u32_le(bytes, cur + 18)? as usize;
-            let uncomp_size = read_u32_le(bytes, cur + 22)? as usize;
-            let name_len = usize::from(read_u16_le(bytes, cur + 26)?);
-            let extra_len = usize::from(read_u16_le(bytes, cur + 28)?);
-            let name_start = cur + 30;
+        let mut seen = 0usize;
+        while bytes.get(cur..cur.saturating_add(4)) == Some(b"PK\x03\x04") {
+            seen += 1;
+            if seen > MAX_ZIP_ENTRIES {
+                return Err(bad("archive exceeds maximum local entry count"));
+            }
+            let method = read_u16_le(
+                bytes,
+                cur.checked_add(8).ok_or_else(|| bad("offset overflow"))?,
+            )?;
+            let expected_crc = read_u32_le(
+                bytes,
+                cur.checked_add(14).ok_or_else(|| bad("offset overflow"))?,
+            )?;
+            let comp_size = read_u32_le(
+                bytes,
+                cur.checked_add(18).ok_or_else(|| bad("offset overflow"))?,
+            )? as usize;
+            let uncomp_size = read_u32_le(
+                bytes,
+                cur.checked_add(22).ok_or_else(|| bad("offset overflow"))?,
+            )? as usize;
+            let name_len = usize::from(read_u16_le(
+                bytes,
+                cur.checked_add(26).ok_or_else(|| bad("offset overflow"))?,
+            )?);
+            let extra_len = usize::from(read_u16_le(
+                bytes,
+                cur.checked_add(28).ok_or_else(|| bad("offset overflow"))?,
+            )?);
+            let name_start = cur
+                .checked_add(30)
+                .ok_or_else(|| bad("local name offset overflow"))?;
+            let name_end = name_start
+                .checked_add(name_len)
+                .ok_or_else(|| bad("local name length overflow"))?;
             let name = std::str::from_utf8(
                 bytes
-                    .get(name_start..name_start + name_len)
+                    .get(name_start..name_end)
                     .ok_or_else(|| bad("truncated local entry name"))?,
             )
             .map_err(|_| bad("non-UTF-8 ZIP entry name"))?;
-            let data_start = name_start + name_len + extra_len;
+            let data_start = name_end
+                .checked_add(extra_len)
+                .ok_or_else(|| bad("local data offset overflow"))?;
             let data_end = data_start
                 .checked_add(comp_size)
                 .ok_or_else(|| bad("entry length overflow"))?;
-            if wanted.contains(&name) {
+            if data_end <= cur {
+                return Err(bad("non-advancing ZIP local entry"));
+            }
+            if wanted.contains(&name) && !out.iter().any(|(n, _)| n == name) {
                 if uncomp_size > MAX_NPZ_ENTRY_BYTES {
                     return Err(bad("entry exceeds 64 MiB limit"));
                 }
@@ -225,6 +320,10 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
                     .get(data_start..data_end)
                     .ok_or_else(|| bad("truncated local entry payload"))?;
                 let unpacked = unpack_entry(method, payload, uncomp_size, expected_crc, name)?;
+                total_unpacked = total_unpacked
+                    .checked_add(unpacked.len())
+                    .filter(|&t| t <= MAX_NPZ_TOTAL_UNCOMPRESSED_BYTES)
+                    .ok_or_else(|| bad("combined uncompressed entries exceed 128 MiB limit"))?;
                 out.push((name.to_owned(), unpacked));
             }
             cur = data_end;
@@ -423,6 +522,11 @@ pub fn parse_npz_csi_bytes(bytes: &[u8], source: SourceKind) -> Result<Vec<CsiFr
         return Err(bad("csi_data.npy exceeds maximum frame count"));
     }
     let n_sc = cols / 2;
+    if n_sc > MAX_NPZ_SUBCARRIERS {
+        return Err(bad(format!(
+            "csi_data.npy declares {n_sc} subcarriers (exceeds {MAX_NPZ_SUBCARRIERS} limit)"
+        )));
+    }
 
     let ts_us: Option<Vec<u64>> = if let Some((name, raw)) = entries.iter().find(|(n, _)| {
         matches!(
@@ -680,6 +784,25 @@ mod tests {
         let cd_pos2 = bad_crc.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
         bad_crc[cd_pos2 + 16] ^= 0xFF;
         assert!(parse_npz_csi_bytes(&bad_crc, SourceKind::Replay).is_err());
+
+        // Excessive Central Directory entry count rejected
+        let mut many = build_stored_npz_for_test(&[("csi_data.npy", &csi)]);
+        let eocd = many.windows(4).position(|w| w == b"PK\x05\x06").unwrap();
+        many[eocd + 10..eocd + 12].copy_from_slice(&((MAX_ZIP_ENTRIES as u16) + 1).to_le_bytes());
+        assert!(parse_npz_csi_bytes(&many, SourceKind::Replay).is_err());
+
+        // Duplicate entry names are deduplicated (first entry wins)
+        let csi2 = encode_npy_i8_2d(1, 2, &[6, 8]);
+        let dup = build_stored_npz_for_test(&[("csi_data.npy", &csi), ("csi_data.npy", &csi2)]);
+        let dup_frames = parse_npz_csi_bytes(&dup, SourceKind::Replay).unwrap();
+        assert_eq!(dup_frames.len(), 1);
+        assert!((dup_frames[0].amplitudes()[0] - 5.0).abs() < 1e-6);
+
+        // Excessive subcarrier count rejected
+        let wide_vals = vec![1i8; (MAX_NPZ_SUBCARRIERS + 1) * 2];
+        let wide_npy = encode_npy_i8_2d(1, wide_vals.len(), &wide_vals);
+        let wide_npz = build_stored_npz_for_test(&[("csi_data.npy", &wide_npy)]);
+        assert!(parse_npz_csi_bytes(&wide_npz, SourceKind::Replay).is_err());
     }
 
     #[test]

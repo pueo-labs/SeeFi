@@ -1041,18 +1041,18 @@ checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "seefi-cli"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "seefi-core",
 ]
 
 [[package]]
 name = "seefi-core"
-version = "0.14.0"
+version = "0.14.1"
 
 [[package]]
 name = "seefi-ui"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "seefi-core",
  "softbuffer",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "seefi-web"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "seefi-core",
 ]

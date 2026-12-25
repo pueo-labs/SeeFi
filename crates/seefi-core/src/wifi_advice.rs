@@ -240,9 +240,9 @@ pub fn render_home_wifi_png(
     height: u32,
     palette: PaletteKind,
 ) -> Result<Vec<u8>, CoreError> {
-    if width < 640 || height < 420 {
+    if width < 640 || height < 420 || width > 4_096 || height > 4_096 {
         return Err(CoreError::Render(
-            "home Wi-Fi chart viewport must be at least 640x420 pixels".to_owned(),
+            "home Wi-Fi chart viewport must be within 640x420..=4096x4096 pixels".to_owned(),
         ));
     }
     let mut fb = FrameBuffer::new(width, height, tokens::CHASSIS);
@@ -515,7 +515,7 @@ pub fn parse_wifi_survey_csv(text: &str) -> Result<Vec<WifiMapPoint>, CoreError>
         let label = cols
             .get(3)
             .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(20).collect());
+            .map(|s| s.chars().filter(|c| !c.is_control()).take(20).collect());
         pts.push(WifiMapPoint {
             x_m,
             y_m,
@@ -616,17 +616,17 @@ pub fn analyze_room_wifi_health(
 pub fn format_room_wifi_health(health: &[RoomWifiHealth]) -> String {
     let mut out = String::from("SEEFI HOME WI-FI DEAD-ZONE SUMMARY\n");
     for r in health {
+        let safe_zone = crate::error::printable(&r.zone);
         if let (Some(med), Some(min)) = (r.median_rssi_dbm, r.min_rssi_dbm) {
             let _ = writeln!(
                 out,
-                "  {:<22} {:<10} med {:>5.1} dBm  min {:>5.1} dBm  ({} spot(s))",
-                r.zone, r.status, med, min, r.sample_count
+                "  {safe_zone:<22} {:<10} med {:>5.1} dBm  min {:>5.1} dBm  ({} spot(s))",
+                r.status, med, min, r.sample_count
             );
         } else {
             let _ = writeln!(
                 out,
-                "  {:<22} UNMEASURED (0 spots; no estimate fabricated)",
-                r.zone
+                "  {safe_zone:<22} UNMEASURED (0 spots; no estimate fabricated)"
             );
         }
     }
@@ -650,12 +650,15 @@ pub fn room_wifi_health_json(health: &[RoomWifiHealth]) -> String {
         let min = r
             .min_rssi_dbm
             .map_or_else(|| "null".to_owned(), |v| format!("{v:.1}"));
-        let esc: String = r
-            .zone
-            .chars()
-            .filter(|c| !c.is_control())
-            .flat_map(|c| if c == '"' { vec!['\\', '"'] } else { vec![c] })
-            .collect();
+        let mut esc = String::with_capacity(r.zone.len());
+        for c in r.zone.chars() {
+            match c {
+                '\\' => esc.push_str("\\\\"),
+                '"' => esc.push_str("\\\""),
+                c if c.is_control() => {}
+                c => esc.push(c),
+            }
+        }
         let _ = write!(
             s,
             "{{\"zone\":\"{esc}\",\"outside_ring\":{},\"samples\":{},\"median_rssi_dbm\":{med},\"min_rssi_dbm\":{min},\"status\":\"{}\"}}",
@@ -677,9 +680,9 @@ pub fn render_home_wifi_map_png(
     palette: PaletteKind,
     source: crate::provenance::SourceKind,
 ) -> Result<Vec<u8>, CoreError> {
-    if width < 640 || height < 420 {
+    if width < 640 || height < 420 || width > 4_096 || height > 4_096 {
         return Err(CoreError::Render(
-            "home Wi-Fi map viewport must be at least 640x420 pixels".to_owned(),
+            "home Wi-Fi map viewport must be within 640x420..=4096x4096 pixels".to_owned(),
         ));
     }
     let mut fb = FrameBuffer::new(width, height, tokens::CHASSIS);
@@ -1046,6 +1049,20 @@ mod tests {
         assert!(format_home_wifi_report(&report).contains("channel 11"));
         let png = render_home_wifi_png(&report, 800, 500, PaletteKind::RadioLight).unwrap();
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Backslash, quote, and ANSI escape inside zone name produce valid JSON & safe terminal output.
+        let tricky = vec![RoomWifiHealth {
+            zone: "Den\\A \"1\"\x1b[31m".to_owned(),
+            outside_ring: false,
+            sample_count: 1,
+            median_rssi_dbm: Some(-58.0),
+            min_rssi_dbm: Some(-58.0),
+            status: "STRONG",
+        }];
+        let js = room_wifi_health_json(&tricky);
+        assert!(crate::json::Json::parse(&js).is_ok(), "invalid JSON: {js}");
+        let formatted = format_room_wifi_health(&tricky);
+        assert!(!formatted.contains('\x1b'));
     }
 
     #[test]
@@ -1082,5 +1099,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Backslash, quote, and ANSI escape inside zone name produce valid JSON & safe terminal output.
+        let tricky = vec![RoomWifiHealth {
+            zone: "Den\\A \"1\"\x1b[31m".to_owned(),
+            outside_ring: false,
+            sample_count: 1,
+            median_rssi_dbm: Some(-58.0),
+            min_rssi_dbm: Some(-58.0),
+            status: "STRONG",
+        }];
+        let js = room_wifi_health_json(&tricky);
+        assert!(crate::json::Json::parse(&js).is_ok(), "invalid JSON: {js}");
+        let formatted = format_room_wifi_health(&tricky);
+        assert!(!formatted.contains('\x1b'));
     }
 }

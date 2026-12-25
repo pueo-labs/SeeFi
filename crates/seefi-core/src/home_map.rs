@@ -28,6 +28,8 @@ pub const MAX_FLOORPLAN_NODES: usize = 32;
 pub const MAX_FLOORPLAN_ZONES: usize = 32;
 /// Maximum number of wall segments in a floorplan.
 pub const MAX_FLOORPLAN_WALLS: usize = 64;
+/// Maximum allowed render dimension (width or height) in pixels.
+pub const MAX_HOME_RENDER_DIM: u32 = 4_096;
 
 /// A named rectangular zone inside (or outside) the sensor ring.
 #[derive(Debug, Clone, PartialEq)]
@@ -466,6 +468,15 @@ pub fn parse_home_floorplan_json(text: &str) -> Result<HomeFloorplan, CoreError>
             .get("z_m")
             .and_then(Json::num)
             .unwrap_or(f64::from(sensor_z_m));
+        if !id.is_finite() || !(0.0..=10_000.0).contains(&id) {
+            return Err(CoreError::Format(
+                "node \"id\" must be finite and within 0..=10000".to_owned(),
+            ));
+        }
+        let nid = id.round() as usize;
+        if nodes.iter().any(|n: &RtiNode| n.id == nid) {
+            return Err(CoreError::Format(format!("duplicate node id {nid}")));
+        }
         if ![x_m, y_m, z_m]
             .iter()
             .all(|v| v.is_finite() && v.abs() <= f64::from(MAX_FLOORPLAN_SIDE_M))
@@ -475,7 +486,7 @@ pub fn parse_home_floorplan_json(text: &str) -> Result<HomeFloorplan, CoreError>
             )));
         }
         nodes.push(RtiNode {
-            id: id.max(0.0).round() as usize,
+            id: nid,
             x_m: x_m as f32,
             y_m: y_m as f32,
             z_m: z_m as f32,
@@ -503,6 +514,7 @@ pub fn parse_home_floorplan_json(text: &str) -> Result<HomeFloorplan, CoreError>
                     .and_then(Json::str)
                     .unwrap_or("")
                     .chars()
+                    .filter(|c| !c.is_control())
                     .take(24)
                     .collect();
                 walls.push(HomeWall {
@@ -529,6 +541,7 @@ pub fn parse_home_floorplan_json(text: &str) -> Result<HomeFloorplan, CoreError>
                 .and_then(Json::str)
                 .unwrap_or("Zone")
                 .chars()
+                .filter(|c| !c.is_control())
                 .take(36)
                 .collect();
             let x0 = z.get("x_min").and_then(Json::num).unwrap_or(0.0) as f32;
@@ -557,6 +570,7 @@ pub fn parse_home_floorplan_json(text: &str) -> Result<HomeFloorplan, CoreError>
         .and_then(Json::str)
         .unwrap_or("Custom Home")
         .chars()
+        .filter(|c| !c.is_control())
         .take(48)
         .collect();
 
@@ -1286,7 +1300,7 @@ pub fn format_activity_log(timeline: &ActivityTimeline) -> String {
             ms / 60_000,
             (ms % 60_000) / 1_000,
             (ms % 1_000) / 100,
-            ev.describe()
+            crate::error::printable(&ev.describe())
         );
     }
     out.push_str("Note: shadows show RF attenuation only, never identity or species. No motion != empty room.\n");
@@ -1395,19 +1409,19 @@ pub fn summarize_zone_activity(
 pub fn format_zone_summary(summary: &[ZoneActivitySummary]) -> String {
     let mut out = String::from("ROOM ACTIVITY SUMMARY\n");
     for r in summary {
+        let safe_zone = crate::error::printable(&r.zone);
         if r.outside_ring {
-            let _ = writeln!(out, "  {:<22} outside sensor ring (blind)", r.zone);
+            let _ = writeln!(out, "  {safe_zone:<22} outside sensor ring (blind)");
         } else if r.visits == 0 {
             let _ = writeln!(
                 out,
-                "  {:<22} no motion detected (does not prove empty)",
-                r.zone
+                "  {safe_zone:<22} no motion detected (does not prove empty)"
             );
         } else {
             let _ = writeln!(
                 out,
-                "  {:<22} {:>2} visit(s), {:>4.1} s linger, peak {:.1} dB",
-                r.zone, r.visits, r.total_dwell_s, r.peak_db
+                "  {safe_zone:<22} {:>2} visit(s), {:>4.1} s linger, peak {:.1} dB",
+                r.visits, r.total_dwell_s, r.peak_db
             );
         }
     }
@@ -1470,6 +1484,9 @@ impl HomeMapBounds {
     /// Convert framebuffer pixel coordinates `(px, py)` back to room meters `(x_m, y_m)`.
     #[must_use]
     pub fn to_room_xy(&self, px: f32, py: f32) -> Option<(f32, f32)> {
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
         if px < self.x as f32
             || px > (self.x + self.w) as f32
             || py < self.y as f32
@@ -1562,10 +1579,14 @@ pub fn render_home_map(
     fp: &HomeFloorplan,
     cfg: HomeMapRenderConfig<'_>,
 ) -> Result<FrameBuffer, CoreError> {
-    if cfg.width < 320 || cfg.height < 240 {
-        return Err(CoreError::Render(
-            "home map viewport must be at least 320x240 pixels".to_owned(),
-        ));
+    if cfg.width < 320
+        || cfg.height < 240
+        || cfg.width > MAX_HOME_RENDER_DIM
+        || cfg.height > MAX_HOME_RENDER_DIM
+    {
+        return Err(CoreError::Render(format!(
+            "home map viewport must be within 320x240..={MAX_HOME_RENDER_DIM}x{MAX_HOME_RENDER_DIM} pixels"
+        )));
     }
     let mut fb = FrameBuffer::new(cfg.width, cfg.height, tokens::CHASSIS);
     draw_home_map_onto(&mut fb, fp, cfg, cfg.width);
@@ -1585,10 +1606,10 @@ pub fn render_home_summary_png(
     palette: PaletteKind,
     source: SourceKind,
 ) -> Result<Vec<u8>, CoreError> {
-    if width < 640 || height < 420 {
-        return Err(CoreError::Render(
-            "home summary viewport must be at least 640x420 pixels".to_owned(),
-        ));
+    if width < 640 || height < 420 || width > MAX_HOME_RENDER_DIM || height > MAX_HOME_RENDER_DIM {
+        return Err(CoreError::Render(format!(
+            "home summary viewport must be within 640x420..={MAX_HOME_RENDER_DIM}x{MAX_HOME_RENDER_DIM} pixels"
+        )));
     }
     let peak = cumulative_peak_field(frames);
     let mut fb = FrameBuffer::new(width, height, tokens::CHASSIS);
@@ -1808,10 +1829,14 @@ pub fn render_home_map_rgba(
     fp: &HomeFloorplan,
     cfg: HomeMapRenderConfig<'_>,
 ) -> Result<Vec<u8>, CoreError> {
-    if cfg.width < 320 || cfg.height < 240 {
-        return Err(CoreError::Render(
-            "home map viewport must be at least 320x240 pixels".to_owned(),
-        ));
+    if cfg.width < 320
+        || cfg.height < 240
+        || cfg.width > MAX_HOME_RENDER_DIM
+        || cfg.height > MAX_HOME_RENDER_DIM
+    {
+        return Err(CoreError::Render(format!(
+            "home map viewport must be within 320x240..={MAX_HOME_RENDER_DIM}x{MAX_HOME_RENDER_DIM} pixels"
+        )));
     }
     let mut fb = FrameBuffer::new(cfg.width, cfg.height, Rgb8::new(0x0B, 0x0F, 0x16));
     let marker_bg = Rgb8::new(0x0B, 0x0F, 0x16);
@@ -2337,6 +2362,51 @@ mod tests {
 
         // Bounds reject oversized rooms.
         assert!(parse_home_floorplan_json(&json.replace("8.00", "99.00")).is_err());
+
+        // NaN pixel coordinates must return None (never Some((NaN, NaN))).
+        let bounds = home_map_plot_bounds(&fp, 800, 600);
+        assert_eq!(bounds.to_room_xy(f32::NAN, 100.0), None);
+        assert_eq!(bounds.to_room_xy(100.0, f32::INFINITY), None);
+
+        // Duplicate and negative node IDs must be rejected.
+        let dup_json = json.replace("\"id\": 1,", "\"id\": 0,");
+        assert!(parse_home_floorplan_json(&dup_json).is_err());
+        let neg_json = json.replace("\"id\": 0,", "\"id\": -5,");
+        assert!(parse_home_floorplan_json(&neg_json).is_err());
+
+        // Control characters in room/zone names are stripped.
+        let esc_json = json.replace("Front Window", "Front\\u001b[31m Window");
+        let parsed_esc = parse_home_floorplan_json(&esc_json).unwrap();
+        assert!(
+            parsed_esc
+                .zones
+                .iter()
+                .all(|z| !z.name.chars().any(char::is_control))
+        );
+
+        // Oversized render dimensions rejected before allocation.
+        assert!(
+            render_home_map(
+                &fp,
+                HomeMapRenderConfig {
+                    width: MAX_HOME_RENDER_DIM + 1,
+                    height: 600,
+                    palette: PaletteKind::RadioLight,
+                    source: SourceKind::Synthetic,
+                    at_ms: None,
+                    recon: None,
+                    coverage: None,
+                    tracks: &[],
+                    offline_node_ids: &[],
+                    total_links: 66,
+                    transparent_room_bg: false,
+                    selected_node_id: None,
+                    show_links: true,
+                    show_all_trails: false,
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]

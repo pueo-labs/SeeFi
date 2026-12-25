@@ -1221,6 +1221,12 @@ fn with_app_id(attrs: WindowAttributes) -> WindowAttributes {
     attrs
 }
 
+impl Drop for InstrumentApp {
+    fn drop(&mut self) {
+        self.rti_replay_stop.store(true, Ordering::Relaxed);
+    }
+}
+
 impl ApplicationHandler for InstrumentApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -1306,7 +1312,10 @@ impl ApplicationHandler for InstrumentApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.rti_replay_stop.store(true, Ordering::Relaxed);
+                event_loop.exit();
+            }
             WindowEvent::Focused(false) => {
                 self.dragging_orbit = false;
                 self.last_cursor_xy = None;
@@ -1408,6 +1417,7 @@ impl ApplicationHandler for InstrumentApp {
                             self.show_help = false;
                         }
                         Key::Character(ref ch) if ch.eq_ignore_ascii_case("q") => {
+                            self.rti_replay_stop.store(true, Ordering::Relaxed);
                             event_loop.exit();
                             return;
                         }
@@ -1425,6 +1435,7 @@ impl ApplicationHandler for InstrumentApp {
                         self.last_tick = Instant::now();
                     }
                     Key::Named(NamedKey::Escape) => {
+                        self.rti_replay_stop.store(true, Ordering::Relaxed);
                         event_loop.exit();
                         return;
                     }
@@ -1443,6 +1454,7 @@ impl ApplicationHandler for InstrumentApp {
                         "6" => self.set_mode(ViewMode::Holography3D),
                         "7" => self.set_mode(ViewMode::Radar3D),
                         "q" | "Q" => {
+                            self.rti_replay_stop.store(true, Ordering::Relaxed);
                             event_loop.exit();
                             return;
                         }
@@ -2505,12 +2517,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
-}
-
-impl Drop for InstrumentApp {
-    fn drop(&mut self) {
-        self.rti_replay_stop.store(true, Ordering::Relaxed);
-    }
 }
 
 #[cfg(test)]

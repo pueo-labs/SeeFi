@@ -10,7 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use seefi_core::array_phase::audit_phase_csv;
 use seefi_core::case_file::Case;
-use seefi_core::case_home::{HomeCase, generate_front_window_mesh_csv};
+use seefi_core::case_home::{
+    HomeCase, export_multi_walkby_csv, generate_front_window_mesh_csv,
+    sample_dual_walkby_for_floorplan,
+};
 use seefi_core::csi::MotionVerdict;
 use seefi_core::csi_bench::{
     CsiFreeze, CsiQualifier, CsiSessionHeader, CsiSessionWriter, PrimaryDetector,
@@ -113,8 +116,34 @@ fn positionals(args: &[String]) -> Vec<&String> {
     out
 }
 
+const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RECORDING_BYTES: u64 = 128 * 1024 * 1024;
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.is_file()
+        && meta.len() > max_bytes
+    {
+        return Err(format!(
+            "{} is {} bytes (exceeds {max_bytes}-byte limit)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("{} exceeds {max_bytes}-byte limit", path.display()));
+    }
+    Ok(buf)
+}
+
 fn read_text(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
+    let bytes = read_bounded_bytes(path, MAX_TEXT_BYTES)?;
+    String::from_utf8(bytes).map_err(|e| format!("failed to read {}: {e}", path.display()))
 }
 
 fn create_parent(path: &Path) -> CmdResult {
@@ -253,7 +282,7 @@ pub fn cmd_watch_motion(args: &[String]) -> CmdResult {
     } else {
         let spec = crate::parse_flag_value(args, "--source-file").unwrap_or("-");
         if spec != "-" && spec.to_ascii_lowercase().ends_with(".npz") {
-            let bytes = fs::read(spec).map_err(|e| format!("failed to read {spec}: {e}"))?;
+            let bytes = read_bounded_bytes(Path::new(spec), MAX_RECORDING_BYTES)?;
             let frames = parse_npz_csi_bytes(&bytes, source).map_err(text)?;
             let count = frames.len();
             for frame in &frames {
@@ -306,10 +335,8 @@ pub fn cmd_home_test(args: &[String]) -> CmdResult {
             let chip = parse_flag_value(sub, "--chip").unwrap_or("esp32-s3");
             let band = parse_flag_value(sub, "--band").unwrap_or("2.4GHz");
             let consent = sub.iter().any(|a| a == "--consent-all-present");
-            let rec_bytes = fs::read(&rec_path)
-                .map_err(|e| format!("failed to read {}: {e}", rec_path.display()))?;
-            let lbl_bytes = fs::read(&lbl_path)
-                .map_err(|e| format!("failed to read {}: {e}", lbl_path.display()))?;
+            let rec_bytes = read_bounded_bytes(&rec_path, MAX_RECORDING_BYTES)?;
+            let lbl_bytes = read_bounded_bytes(&lbl_path, MAX_TEXT_BYTES)?;
             let seal = create_seal(&rec_bytes, &lbl_bytes, chip, band, consent).map_err(text)?;
             let json = seal.to_json();
             create_parent(&out_path)?;
@@ -346,15 +373,12 @@ pub fn cmd_home_test(args: &[String]) -> CmdResult {
                     out_path.display()
                 ));
             }
-            let seal_bytes = fs::read(&seal_path)
-                .map_err(|e| format!("failed to read {}: {e}", seal_path.display()))?;
+            let seal_bytes = read_bounded_bytes(&seal_path, MAX_TEXT_BYTES)?;
             let seal_text = String::from_utf8(seal_bytes.clone())
                 .map_err(|_| "seal is not UTF-8".to_owned())?;
             let seal = HomeTestSeal::from_json(&seal_text).map_err(text)?;
-            let rec_bytes = fs::read(&rec_path)
-                .map_err(|e| format!("failed to read {}: {e}", rec_path.display()))?;
-            let lbl_bytes = fs::read(&lbl_path)
-                .map_err(|e| format!("failed to read {}: {e}", lbl_path.display()))?;
+            let rec_bytes = read_bounded_bytes(&rec_path, MAX_RECORDING_BYTES)?;
+            let lbl_bytes = read_bounded_bytes(&lbl_path, MAX_TEXT_BYTES)?;
             let frames = if rec_bytes.starts_with(b"SEEFICS1") {
                 read_csi_session(&rec_bytes).map_err(text)?.session.frames
             } else if looks_like_npz(&rec_bytes) {
@@ -401,10 +425,8 @@ pub fn cmd_home_test(args: &[String]) -> CmdResult {
             let lbl_path = PathBuf::from(required(sub, "--labels")?);
             let seal_text = read_text(&seal_path)?;
             let seal = HomeTestSeal::from_json(&seal_text).map_err(text)?;
-            let rec_bytes = fs::read(&rec_path)
-                .map_err(|e| format!("failed to read {}: {e}", rec_path.display()))?;
-            let lbl_bytes = fs::read(&lbl_path)
-                .map_err(|e| format!("failed to read {}: {e}", lbl_path.display()))?;
+            let rec_bytes = read_bounded_bytes(&rec_path, MAX_RECORDING_BYTES)?;
+            let lbl_bytes = read_bounded_bytes(&lbl_path, MAX_TEXT_BYTES)?;
             let rec_sha = sha256_hex(&rec_bytes);
             let lbl_sha = sha256_hex(&lbl_bytes);
             if rec_sha != seal.recording_sha256 {
@@ -1606,10 +1628,18 @@ pub fn cmd_home_wifi(args: &[String]) -> CmdResult {
         .unwrap_or("3")
         .parse()
         .map_err(|_| "invalid --interval-s value".to_owned())?;
+    if !(1..=3_600).contains(&interval_s) {
+        return Err("invalid --interval-s value (expected 1..=3600)".to_owned());
+    }
     let max_iters: Option<usize> = parse_flag_value(args, "--iterations")
         .map(|s| s.parse::<usize>())
         .transpose()
         .map_err(|_| "invalid --iterations value".to_owned())?;
+    if let Some(m) = max_iters
+        && !(1..=100_000).contains(&m)
+    {
+        return Err("invalid --iterations value (expected 1..=100000)".to_owned());
+    }
     let salt = unix_now()?.wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
     let sample_once = || -> Result<seefi_core::wifi_advice::HomeWifiReport, String> {
@@ -1744,7 +1774,12 @@ pub fn cmd_room_demo(args: &[String]) -> CmdResult {
     let fp = preset.floorplan();
     let mesh_out = required(args, "--mesh-out")?;
     let room_out = required(args, "--room-out")?;
-    let csv = generate_front_window_mesh_csv().map_err(text)?;
+    let csv = match preset {
+        HomePreset::RanchHome => generate_front_window_mesh_csv().map_err(text)?,
+        HomePreset::Apartment | HomePreset::LabRoom => {
+            export_multi_walkby_csv(&fp, &sample_dual_walkby_for_floorplan(&fp)).map_err(text)?
+        }
+    };
     let room_json = home_floorplan_to_json(&fp);
     create_parent(Path::new(mesh_out))?;
     create_parent(Path::new(room_out))?;

@@ -302,11 +302,26 @@ pub fn parse_espectre_url(url: &str) -> Result<(String, u16, String), CoreError>
     } else {
         (authority.to_owned(), DEFAULT_ESPECTRE_PORT)
     };
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(CoreError::Format(
+            "ESPectre URL host contains invalid characters".to_owned(),
+        ));
+    }
     let clean_path = if path.is_empty() || path == "/" {
         DEFAULT_ESPECTRE_PATH.to_owned()
-    } else if path.contains(['\r', '\n', ' ']) {
+    } else if path.len() > 256
+        || !path.starts_with('/')
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_control() && !b.is_ascii_whitespace())
+    {
         return Err(CoreError::Format(
-            "ESPectre URL path contains invalid control characters".to_owned(),
+            "ESPectre URL path contains invalid characters or exceeds 256 bytes".to_owned(),
         ));
     } else {
         path.to_owned()
@@ -369,20 +384,28 @@ impl<R: Read> ChunkedReader<R> {
     fn read_line_bounded(&mut self) -> std::io::Result<String> {
         let mut buf = Vec::with_capacity(64);
         let mut byte = [0u8; 1];
-        while buf.len() < 128 {
-            match self.inner.read(&mut byte)? {
-                0 => {
+        loop {
+            match self.inner.read(&mut byte) {
+                Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "EOF inside chunk size line",
                     ));
                 }
-                _ => {
+                Ok(_) => {
                     buf.push(byte[0]);
                     if byte[0] == b'\n' {
                         break;
                     }
+                    if buf.len() >= 128 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "HTTP chunk header line exceeds 128 bytes",
+                        ));
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
         }
         String::from_utf8(buf).map_err(|_| {
@@ -424,9 +447,15 @@ impl<R: Read> Read for ChunkedReader<R> {
         }
         self.remaining -= n;
         if self.remaining == 0 {
-            // Consume trailing CRLF after the chunk payload.
+            // Consume and validate trailing CRLF after the chunk payload.
             let mut crlf = [0u8; 2];
             self.inner.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid HTTP chunk trailer (expected CRLF)",
+                ));
+            }
         }
         Ok(n)
     }
@@ -646,6 +675,19 @@ mod tests {
         );
         assert!(parse_espectre_url("https://sensor.local").is_err());
         assert!(parse_espectre_url("http://user:pass@sensor.local").is_err());
+        assert!(parse_espectre_url("http://evil.local\r\nX-Inject: 1/csi").is_err());
+        assert!(parse_espectre_url("http://sensor.local/bad\tpath").is_err());
+        assert!(parse_espectre_url(&format!("http://sensor.local/{}", "a".repeat(260))).is_err());
+
+        // Overlong chunk size line and invalid chunk trailer must fail closed.
+        let overlong = vec![b'0'; 140];
+        let mut r1 = ChunkedReader::new(overlong.as_slice());
+        let mut sink = [0u8; 16];
+        assert!(r1.read(&mut sink).is_err());
+
+        let bad_trailer = b"2\r\nabXX0\r\n\r\n";
+        let mut r2 = ChunkedReader::new(bad_trailer.as_slice());
+        assert!(r2.read(&mut sink).is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

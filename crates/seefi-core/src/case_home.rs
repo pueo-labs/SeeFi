@@ -405,6 +405,14 @@ fn validate_walk_paths(
                 "each walk-by path needs at least 2 waypoints".to_owned(),
             ));
         }
+        if p.waypoints
+            .iter()
+            .any(|&(x, y)| !x.is_finite() || !y.is_finite())
+        {
+            return Err(CoreError::Format(
+                "walk-by waypoints must be finite coordinates".to_owned(),
+            ));
+        }
         let speed = p.speed_mps.clamp(0.4, 3.0);
         let delay = p.start_delay_s.clamp(0.0, 20.0);
         let walk_s = (polyline_length(&p.waypoints).max(0.25) / speed).clamp(1.0, 40.0);

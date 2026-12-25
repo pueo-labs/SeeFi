@@ -204,6 +204,10 @@ pub fn create_seal(
     })
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn sanitize_tag(s: &str, field: &str) -> Result<String, CoreError> {
     let t = s.trim();
     if t.is_empty()
@@ -264,14 +268,35 @@ impl HomeTestSeal {
                 "seal does not record consent_all_present=true".to_owned(),
             ));
         }
+        let seefi_version = sanitize_tag(&req_str("seefi_version")?, "seefi_version")?;
+        let detector_id = req_str("detector_id")?;
+        if detector_id != DETECTOR_ID {
+            return Err(CoreError::Format(format!(
+                "unsupported detector_id '{detector_id}' (expected '{DETECTOR_ID}')"
+            )));
+        }
+        let recording_sha256 = req_str("recording_sha256")?;
+        if !is_sha256_hex(&recording_sha256) {
+            return Err(CoreError::Format(
+                "seal recording_sha256 must be 64 lowercase hex characters".to_owned(),
+            ));
+        }
+        let labels_sha256 = req_str("labels_sha256")?;
+        if !is_sha256_hex(&labels_sha256) {
+            return Err(CoreError::Format(
+                "seal labels_sha256 must be 64 lowercase hex characters".to_owned(),
+            ));
+        }
+        let chip = sanitize_tag(&req_str("chip")?, "chip")?;
+        let band = sanitize_tag(&req_str("band")?, "band")?;
         Ok(Self {
             format,
-            seefi_version: req_str("seefi_version")?,
-            detector_id: req_str("detector_id")?,
-            recording_sha256: req_str("recording_sha256")?,
-            labels_sha256: req_str("labels_sha256")?,
-            chip: req_str("chip")?,
-            band: req_str("band")?,
+            seefi_version,
+            detector_id,
+            recording_sha256,
+            labels_sha256,
+            chip,
+            band,
             consent_all_present: true,
         })
     }
@@ -460,22 +485,49 @@ pub fn parse_and_validate_receipt(text: &str) -> Result<HomeTestReceipt, CoreErr
             "invalid evidence_class '{evidence_class}'"
         )));
     }
+    let seefi_version = sanitize_tag(&req_str("seefi_version")?, "seefi_version")?;
+    let detector_id = sanitize_tag(&req_str("detector_id")?, "detector_id")?;
+    let seal_sha256 = req_str("seal_sha256")?;
+    if !is_sha256_hex(&seal_sha256) {
+        return Err(CoreError::Format(
+            "receipt seal_sha256 must be 64 lowercase hex characters".to_owned(),
+        ));
+    }
+    let chip = sanitize_tag(&req_str("chip")?, "chip")?;
+    let band = sanitize_tag(&req_str("band")?, "band")?;
+    let motion_alarm_share = req_num("motion_alarm_share")?;
+    let empty_alarm_share = req_num("empty_alarm_share")?;
+    let still_alarm_share = req_num("still_alarm_share")?;
+    if [motion_alarm_share, empty_alarm_share, still_alarm_share]
+        .iter()
+        .any(|&v| v > 1.0)
+    {
+        return Err(CoreError::Format(
+            "receipt alarm share values must lie within 0.0..=1.0".to_owned(),
+        ));
+    }
+    let fa_num = req_num("empty_false_alarms")?;
+    if fa_num.fract() != 0.0 {
+        return Err(CoreError::Format(
+            "receipt empty_false_alarms must be an integer".to_owned(),
+        ));
+    }
     Ok(HomeTestReceipt {
         format,
         evidence_class,
-        seefi_version: req_str("seefi_version")?,
-        detector_id: req_str("detector_id")?,
-        seal_sha256: req_str("seal_sha256")?,
-        chip: req_str("chip")?,
-        band: req_str("band")?,
+        seefi_version,
+        detector_id,
+        seal_sha256,
+        chip,
+        band,
         motion_duration_s: req_num("motion_duration_s")?,
         empty_duration_s: req_num("empty_duration_s")?,
         still_duration_s: req_num("still_duration_s")?,
         unavailable_duration_s: req_num("unavailable_duration_s")?,
-        motion_alarm_share: req_num("motion_alarm_share")?,
-        empty_alarm_share: req_num("empty_alarm_share")?,
-        still_alarm_share: req_num("still_alarm_share")?,
-        empty_false_alarms: req_num("empty_false_alarms")?.round() as u64,
+        motion_alarm_share,
+        empty_alarm_share,
+        still_alarm_share,
+        empty_false_alarms: fa_num as u64,
         far_upper_95_per_hour: req_num("far_upper_95_per_hour")?,
     })
 }
@@ -585,5 +637,22 @@ mod tests {
             "\"started_at_utc\": \"2026-12-24T12:00:00Z\",\n  \"empty_false_alarms\":",
         );
         assert!(parse_and_validate_receipt(&leaky_ts).is_err());
+
+        // Crafted seal fields (injection, wrong detector, bad hex digest) must fail.
+        let bad_chip = seal_json.replace("esp32-s3", "esp32\\nINJECT");
+        assert!(HomeTestSeal::from_json(&bad_chip).is_err());
+        let bad_det = seal_json.replace(DETECTOR_ID, "unknown-det");
+        assert!(HomeTestSeal::from_json(&bad_det).is_err());
+        let bad_sha = seal_json.replace(&seal.recording_sha256, "not-a-sha256");
+        assert!(HomeTestSeal::from_json(&bad_sha).is_err());
+
+        // Out-of-range alarm shares and bad receipt SHA-256 must fail.
+        let bad_share = json.replace(
+            &format!("\"motion_alarm_share\": {:.4}", receipt.motion_alarm_share),
+            "\"motion_alarm_share\": 1.5000",
+        );
+        assert!(parse_and_validate_receipt(&bad_share).is_err());
+        let bad_rec_sha = json.replace(&receipt.seal_sha256, "abcd");
+        assert!(parse_and_validate_receipt(&bad_rec_sha).is_err());
     }
 }
