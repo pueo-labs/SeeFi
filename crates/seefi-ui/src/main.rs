@@ -28,13 +28,16 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use seefi_core::case_home::generate_front_window_mesh_csv;
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::fresnel::FresnelLinkModel;
 use seefi_core::holography::{
     AxialFocusSlice, HologramReconstruction, PlanarHologram, reconstruct_asm_2d,
     run_canonical_holography,
 };
-use seefi_core::home_map::{HomeFloorplan, HomeMapRenderConfig, HomePreset, render_home_map};
+use seefi_core::home_map::{
+    HomeFloorplan, HomeMapRenderConfig, HomePreset, IncrementalActivityTracker, render_home_map,
+};
 use seefi_core::live_hackrf::{HackRfSweepArgs, LiveEvent, LiveSessionOptions, LiveSweepSession};
 use seefi_core::localize::{EmitterLocalizationFrame, run_canonical_localization};
 use seefi_core::palette::PaletteKind;
@@ -62,6 +65,7 @@ use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{GapReason, SpectrumTimeline, TimelineEntry};
 use seefi_core::summary::WindowSummary;
 use seefi_core::units::{CalibrationState, FrequencyRange, Hz};
+use seefi_core::wifi_advice::{HomeWifiReport, analyze_home_wifi};
 use seefi_core::wifi_scan::{
     WIFI_SCAN_HONEST_NOTE, WifiBand, WifiScanEvent, scan_live_os_wifi_checked,
     wifi_events_to_timeline,
@@ -237,10 +241,13 @@ struct InstrumentApp {
     rti_replay_stop: Arc<AtomicBool>,
     rti_2d_view: bool,
     rti_floorplan: HomeFloorplan,
+    rti_activity: IncrementalActivityTracker,
     live_wifi_rx: Option<Receiver<WifiScanEvent>>,
     live_wifi_band: WifiBand,
     live_wifi_events: Vec<WifiScanEvent>,
     live_wifi_seq: u64,
+    show_wifi_advisor: bool,
+    wifi_advisor: Option<HomeWifiReport>,
     last_surface_size: (u32, u32),
     fresnel_model: FresnelLinkModel,
     timeline: SpectrumTimeline,
@@ -318,10 +325,13 @@ impl InstrumentApp {
             rti_replay_stop: Arc::new(AtomicBool::new(false)),
             rti_2d_view: false,
             rti_floorplan: HomePreset::LabRoom.floorplan(),
+            rti_activity: IncrementalActivityTracker::new(66),
             live_wifi_rx: None,
             live_wifi_band: WifiBand::Band24Ghz,
             live_wifi_events: Vec::new(),
             live_wifi_seq: 0,
+            show_wifi_advisor: false,
+            wifi_advisor: None,
             last_surface_size: (0, 0),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
@@ -386,10 +396,13 @@ impl InstrumentApp {
             rti_replay_stop: Arc::new(AtomicBool::new(false)),
             rti_2d_view: false,
             rti_floorplan: HomePreset::LabRoom.floorplan(),
+            rti_activity: IncrementalActivityTracker::new(66),
             live_wifi_rx: None,
             live_wifi_band: WifiBand::Band24Ghz,
             live_wifi_events: Vec::new(),
             live_wifi_seq: 0,
+            show_wifi_advisor: false,
+            wifi_advisor: None,
             last_surface_size: (0, 0),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
             timeline,
@@ -555,6 +568,14 @@ impl InstrumentApp {
                     WifiScanEvent::Gap { end_ms, .. } => *end_ms,
                 };
                 self.live_wifi_events.push(ev);
+                if let Some(WifiScanEvent::Snapshot { observations, .. }) = self
+                    .live_wifi_events
+                    .iter()
+                    .rev()
+                    .find(|e| matches!(e, WifiScanEvent::Snapshot { .. }))
+                {
+                    self.wifi_advisor = Some(analyze_home_wifi(observations));
+                }
                 // Keep at most 80 snapshots while preserving every remaining event's original timestamp.
                 let snap_count = self
                     .live_wifi_events
@@ -605,6 +626,7 @@ impl InstrumentApp {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     RtiFeedMsg::Frame(recon) => {
+                        self.rti_activity.push_frame(&self.rti_floorplan, &recon);
                         self.live_rti_recon = Some((Instant::now(), recon));
                         changed = true;
                     }
@@ -727,7 +749,7 @@ impl InstrumentApp {
                                 at_ms: recon.log_ts_ms,
                                 recon: Some(&recon),
                                 coverage: None,
-                                tracks: &[],
+                                tracks: self.rti_activity.tracks(),
                                 offline_node_ids: &[],
                                 total_links: solver.links.len(),
                                 transparent_room_bg: false,
@@ -1032,6 +1054,119 @@ impl InstrumentApp {
                 1.08,
                 seefi_core::palette::tokens::TEXT_PRIMARY,
                 0.96,
+            );
+        }
+        if self.mode == ViewMode::Rti3D && self.rti_2d_view {
+            let recent = self.rti_activity.recent_events();
+            if !recent.is_empty() {
+                let take_n = recent.len().min(3);
+                let slice = &recent[recent.len() - take_n..];
+                let card_w = 430.min(fb.width as i32 - 32);
+                let card_h = 24 + take_n as i32 * 16;
+                let cx = (fb.width as i32 - card_w - 16).max(16);
+                let cy = (fb.height as i32 - card_h - 68).max(48);
+                fb.fill_rounded_rect_aa(
+                    cx,
+                    cy,
+                    card_w,
+                    card_h,
+                    6.0,
+                    seefi_core::palette::Rgb8::new(0x0B, 0x11, 0x1A),
+                    0.88,
+                    Some((seefi_core::palette::Rgb8::new(0x36, 0x45, 0x5A), 0.9)),
+                );
+                fb.draw_text_aa(
+                    (cx + 10) as f32,
+                    (cy + 7) as f32,
+                    "LIVE ACTIVITY LOG",
+                    7.8,
+                    1.08,
+                    seefi_core::palette::tokens::AMBER_ACCENT,
+                    0.96,
+                );
+                for (i, ev) in slice.iter().enumerate() {
+                    let ms = ev.jump_ms();
+                    let line: String = format!(
+                        "T+{:02}:{:02} {}",
+                        ms / 60_000,
+                        (ms % 60_000) / 1_000,
+                        ev.describe()
+                    )
+                    .chars()
+                    .take(64)
+                    .collect();
+                    fb.draw_text_aa(
+                        (cx + 10) as f32,
+                        (cy + 21 + i as i32 * 16) as f32,
+                        &line,
+                        7.6,
+                        1.02,
+                        seefi_core::palette::tokens::TEXT_PRIMARY,
+                        0.92,
+                    );
+                }
+            }
+        }
+        if self.live_wifi_rx.is_some()
+            && self.show_wifi_advisor
+            && let Some(ref rep) = self.wifi_advisor
+        {
+            let card_w = 278.min(fb.width as i32 - 32);
+            let card_h = 84;
+            let cx = (fb.width as i32 - card_w - 16).max(16);
+            let cy = 46;
+            fb.fill_rounded_rect_aa(
+                cx,
+                cy,
+                card_w,
+                card_h,
+                6.0,
+                seefi_core::palette::Rgb8::new(0x0B, 0x11, 0x1A),
+                0.88,
+                Some((seefi_core::palette::Rgb8::new(0x4D, 0xD0, 0x8A), 0.72)),
+            );
+            fb.draw_text_aa(
+                (cx + 10) as f32,
+                (cy + 8) as f32,
+                "HOME WI-FI ADVISOR ([A] HIDE)",
+                7.8,
+                1.08,
+                seefi_core::palette::Rgb8::new(0x4D, 0xD0, 0x8A),
+                0.96,
+            );
+            fb.draw_text_aa(
+                (cx + 10) as f32,
+                (cy + 25) as f32,
+                &format!(
+                    "2.4G PICK: CH {}   ·   5G PICK: CH {}",
+                    rep.best_24_channel, rep.best_5_channel
+                ),
+                8.8,
+                1.05,
+                seefi_core::palette::tokens::TEXT_PRIMARY,
+                0.96,
+            );
+            let top = rep.strongest_ap.as_ref().map_or_else(
+                || "No AP beacons seen".to_owned(),
+                |(id, band, ch, rssi)| format!("{id} ({} ch {ch}, {rssi:.0} dBm)", band.label()),
+            );
+            fb.draw_text_aa(
+                (cx + 10) as f32,
+                (cy + 43) as f32,
+                &format!("{} BEACONS · {top}", rep.total_aps),
+                7.4,
+                1.0,
+                seefi_core::palette::tokens::TEXT_MUTED,
+                0.92,
+            );
+            fb.draw_text_aa(
+                (cx + 10) as f32,
+                (cy + 61) as f32,
+                "BEACONS ONLY · NO AIRTIME / MICROWAVE",
+                7.0,
+                1.0,
+                seefi_core::palette::tokens::TEXT_MUTED,
+                0.85,
             );
         }
         if let Some((msg, since)) = self.toast.as_ref() {
@@ -1398,6 +1533,18 @@ impl ApplicationHandler for InstrumentApp {
                                 needs_redraw = false;
                             }
                         }
+                        "a" | "A" => {
+                            if self.live_wifi_rx.is_some() {
+                                self.show_wifi_advisor = !self.show_wifi_advisor;
+                                self.show_toast(if self.show_wifi_advisor {
+                                    "WI-FI CHANNEL ADVISOR: ON"
+                                } else {
+                                    "WI-FI CHANNEL ADVISOR: HIDDEN"
+                                });
+                            } else {
+                                needs_redraw = false;
+                            }
+                        }
                         "x" | "X" => {
                             if self.live_rti == Some(SourceKind::Replay) {
                                 let cur = self.rti_replay_speed.load(Ordering::Relaxed);
@@ -1733,6 +1880,7 @@ fn main() -> ExitCode {
             println!(
                 "                                   Zero-hardware live OS Wi-Fi scanner (MAC-scrubbed)"
             );
+            println!("  seefi-ui --home-demo             Play Ranch Home Front Window 2D/3D demo");
             println!("  seefi-ui --live-rti <PATH|-> [--room <JSON>]");
             println!(
                 "                                   Stream live multi-node ESP32 through-wall RTI mesh"
@@ -1886,10 +2034,130 @@ fn main() -> ExitCode {
             };
             app.live_wifi_rx = Some(rx);
             app.live_wifi_band = band;
+            app.wifi_advisor = initial_events.iter().rev().find_map(|e| match e {
+                WifiScanEvent::Snapshot { observations, .. } => {
+                    Some(analyze_home_wifi(observations))
+                }
+                WifiScanEvent::Gap { .. } => None,
+            });
+            app.show_wifi_advisor = true;
             app.live_wifi_events = initial_events;
             app.config.scale.locked = false;
             app.show_toast(format!("LIVE {WIFI_SCAN_HONEST_NOTE}"));
 
+            let Ok(event_loop) = EventLoop::new() else {
+                eprintln!("error: unable to create native window event loop");
+                return ExitCode::FAILURE;
+            };
+            if let Err(err) = event_loop.run_app(&mut app) {
+                eprintln!("event loop error: {err}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        Some("--home-demo") => {
+            let fp = HomePreset::RanchHome.floorplan();
+            let csv = match generate_front_window_mesh_csv() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error generating home demo: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let solver = match RtiSolver::build(fp.room, fp.nodes.clone(), 36, 30, 0.14, 0.85, 0.22)
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error initializing RTI solver: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tl = match generate_canonical_v1() {
+                Ok((_, t)) => t,
+                Err(e) => {
+                    eprintln!("error initializing fallback timeline: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (tx, rx) = mpsc::sync_channel::<RtiFeedMsg>(4);
+            let replay_paused = Arc::new(AtomicBool::new(false));
+            let replay_speed = Arc::new(AtomicU32::new(2));
+            let replay_stop = Arc::new(AtomicBool::new(false));
+            let bg_paused = replay_paused.clone();
+            let bg_speed = replay_speed.clone();
+            let bg_stop = replay_stop.clone();
+            let bg_solver = solver.clone();
+            let total_links = solver.links.len().max(1);
+            thread::spawn(move || {
+                let mut tracker = RtiMeshTracker::new(bg_solver, 5, 2500);
+                let mut counter = 0usize;
+                let mut prev_log_ts_ms: Option<u64> = None;
+                let read = for_each_rti_packet(BufReader::new(csv.as_bytes()), |pkt| {
+                    if bg_stop.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    if tracker.push_packet(pkt).is_some() {
+                        counter += 1;
+                        if tracker.is_calibrated() && counter >= total_links {
+                            counter = 0;
+                            if let Some(recon) = tracker.reconstruct_now(SourceKind::Synthetic)? {
+                                if let Some(cur_ms) = recon.log_ts_ms {
+                                    if let Some(prev_ms) = prev_log_ts_ms {
+                                        let mut rem = replay_wait_ms(
+                                            prev_ms,
+                                            cur_ms,
+                                            bg_speed.load(Ordering::Relaxed),
+                                        );
+                                        while rem > 0 {
+                                            if bg_stop.load(Ordering::Relaxed) {
+                                                return Ok(false);
+                                            }
+                                            if bg_paused.load(Ordering::Relaxed) {
+                                                thread::sleep(Duration::from_millis(20));
+                                                continue;
+                                            }
+                                            let slice = rem.min(20);
+                                            thread::sleep(Duration::from_millis(slice));
+                                            rem -= slice;
+                                            rem = rem.min(replay_wait_ms(
+                                                prev_ms,
+                                                cur_ms,
+                                                bg_speed.load(Ordering::Relaxed),
+                                            ));
+                                        }
+                                    }
+                                    prev_log_ts_ms = Some(cur_ms);
+                                }
+                                if tx.send(RtiFeedMsg::Frame(recon)).is_err() {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                    Ok(true)
+                });
+                if let Err(e) = read {
+                    eprintln!("error replaying home demo: {e}");
+                }
+                let _ = tx.send(RtiFeedMsg::Ended);
+            });
+            let mut app = match InstrumentApp::new_offline(tl, ViewMode::Rti3D) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error initializing home demo viewer: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            app.rti_activity.reset_for_links(total_links);
+            app.rti_solver = Some(solver);
+            app.rti_floorplan = fp;
+            app.rti_2d_view = true;
+            app.live_rti = Some(SourceKind::Replay);
+            app.live_rti_rx = Some(rx);
+            app.rti_replay_paused = replay_paused;
+            app.rti_replay_speed = replay_speed;
+            app.rti_replay_stop = replay_stop;
+            app.show_toast("HOME DEMO · [V] 2D/3D · [X] SPEED · SPACE PAUSE");
             let Ok(event_loop) = EventLoop::new() else {
                 eprintln!("error: unable to create native window event loop");
                 return ExitCode::FAILURE;
@@ -2047,6 +2315,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            app.rti_activity.reset_for_links(solver.links.len());
             app.rti_solver = Some(solver);
             app.rti_floorplan = loaded_floorplan;
             app.live_rti = Some(source);

@@ -5,13 +5,16 @@
 //! the network or the disk: the page hands over the bytes of files the user picked.
 
 use seefi_core::case_file::Case;
-use seefi_core::case_home::HomeCase;
+use seefi_core::case_home::{
+    HomeCase, export_custom_walkby_csv, generate_busy_evening_scenario, simulate_custom_walkby,
+};
 use seefi_core::error::CoreError;
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
 use seefi_core::home_map::{
-    ActivityTimeline, HomeFloorplan, HomeMapRenderConfig, HomePreset, HomeZone,
-    extract_activity_timeline, parse_home_floorplan_json, render_home_map_rgba,
+    ActivityTimeline, HomeFloorplan, HomeMapRenderConfig, HomePreset, HomeWall, HomeZone,
+    MAX_FLOORPLAN_SIDE_M, MAX_FLOORPLAN_WALLS, MAX_FLOORPLAN_ZONES, extract_activity_timeline,
+    parse_home_floorplan_json, render_home_map_rgba,
 };
 use seefi_core::layout::{LayoutPlan, plan_layout_with_draws};
 use seefi_core::palette::PaletteKind;
@@ -329,6 +332,10 @@ pub struct HomeSession {
     pub coverage: Option<LayoutPlan>,
     /// Whether the coverage overlay is visible.
     pub show_coverage: bool,
+    /// Whether RF mesh link beams are drawn.
+    pub show_links: bool,
+    /// Last exported CSV from a custom walk-by simulation.
+    pub last_sim_csv: Option<String>,
     /// Current playback timestamp (milliseconds).
     pub at_ms: u64,
     /// Start/end timestamp span (milliseconds).
@@ -356,6 +363,8 @@ impl HomeSession {
             total_links,
             coverage: None,
             show_coverage: false,
+            show_links: true,
+            last_sim_csv: None,
             at_ms: 0,
             span_ms: (0, 1_000),
             transparent_bg: false,
@@ -384,11 +393,42 @@ impl HomeSession {
             total_links: sc.total_links,
             coverage: None,
             show_coverage: false,
+            show_links: true,
+            last_sim_csv: None,
             at_ms: case.scene().at_ms,
             span_ms: (first_ms, last_ms),
             transparent_bg: false,
             selected_node_id: None,
             case: Some(case),
+        })
+    }
+
+    /// Open the "Busy Evening" scenario (2 simultaneous crossing shadows).
+    pub fn open_busy_evening() -> Result<Self, CoreError> {
+        let sc = generate_busy_evening_scenario()?;
+        let first_ms = sc.frames.first().and_then(|f| f.log_ts_ms).unwrap_or(0);
+        let last_ms = sc
+            .frames
+            .last()
+            .and_then(|f| f.log_ts_ms)
+            .unwrap_or(36_000)
+            .max(first_ms + 1_000);
+        Ok(Self {
+            floorplan: sc.floorplan,
+            source: SourceKind::Synthetic,
+            frames: sc.frames,
+            offline_nodes: sc.offline_nodes,
+            activity: sc.activity,
+            total_links: sc.total_links,
+            coverage: None,
+            show_coverage: false,
+            show_links: true,
+            last_sim_csv: None,
+            at_ms: 10_000,
+            span_ms: (first_ms, last_ms),
+            transparent_bg: false,
+            selected_node_id: None,
+            case: None,
         })
     }
 
@@ -579,10 +619,10 @@ impl HomeSession {
         y1: f32,
         outside_ring: bool,
     ) -> Result<(), CoreError> {
-        if self.floorplan.zones.len() >= 32 {
-            return Err(CoreError::Format(
-                "a floorplan can have at most 32 zones".to_owned(),
-            ));
+        if self.floorplan.zones.len() >= MAX_FLOORPLAN_ZONES {
+            return Err(CoreError::Format(format!(
+                "a floorplan can have at most {MAX_FLOORPLAN_ZONES} zones"
+            )));
         }
         let clean: String = name.trim().chars().take(36).collect();
         if clean.is_empty() {
@@ -597,6 +637,104 @@ impl HomeSession {
             outside_ring,
         });
         Ok(())
+    }
+
+    /// Add an interior wall segment.
+    pub fn add_wall(&mut self, x1: f32, y1: f32, x2: f32, y2: f32) -> Result<(), CoreError> {
+        if self.floorplan.walls.len() >= MAX_FLOORPLAN_WALLS {
+            return Err(CoreError::Format(format!(
+                "a floorplan can have at most {MAX_FLOORPLAN_WALLS} walls"
+            )));
+        }
+        if (x2 - x1).hypot(y2 - y1) < 0.2 {
+            return Err(CoreError::Format(
+                "drag a longer line to place a wall (>= 0.2 m)".to_owned(),
+            ));
+        }
+        self.floorplan.walls.push(HomeWall {
+            x1,
+            y1,
+            x2,
+            y2,
+            label: "Wall".to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Rescale the entire floorplan proportionally so a known segment measures `known_m`.
+    pub fn calibrate_scale(&mut self, current_m: f32, known_m: f32) -> Result<String, CoreError> {
+        if !current_m.is_finite() || !known_m.is_finite() || current_m < 0.1 || known_m < 0.2 {
+            return Err(CoreError::Format(
+                "click two points apart and enter a valid distance (>= 0.2 m)".to_owned(),
+            ));
+        }
+        let factor = known_m / current_m;
+        let new_w = self.floorplan.room.width_m * factor;
+        let new_d = self.floorplan.room.depth_m * factor;
+        if !(1.5..=MAX_FLOORPLAN_SIDE_M).contains(&new_w)
+            || !(1.5..=MAX_FLOORPLAN_SIDE_M).contains(&new_d)
+        {
+            return Err(CoreError::Format(format!(
+                "calibrated room ({new_w:.1} x {new_d:.1} m) must stay within 1.5..={MAX_FLOORPLAN_SIDE_M:.0} m"
+            )));
+        }
+        self.floorplan.room.width_m = new_w;
+        self.floorplan.room.depth_m = new_d;
+        self.floorplan.room.partition_y_m *= factor;
+        self.floorplan.room.partition_x_span = (
+            self.floorplan.room.partition_x_span.0 * factor,
+            self.floorplan.room.partition_x_span.1 * factor,
+        );
+        for n in &mut self.floorplan.nodes {
+            n.x_m *= factor;
+            n.y_m *= factor;
+        }
+        for w in &mut self.floorplan.walls {
+            w.x1 *= factor;
+            w.y1 *= factor;
+            w.x2 *= factor;
+            w.y2 *= factor;
+        }
+        for z in &mut self.floorplan.zones {
+            z.x_min *= factor;
+            z.x_max *= factor;
+            z.y_min *= factor;
+            z.y_max *= factor;
+        }
+        self.invalidate_layout();
+        Ok(format!("calibrated scale to {new_w:.1} x {new_d:.1} m"))
+    }
+
+    /// Run a custom synthetic walk-by across the current floorplan using real RTI physics.
+    pub fn run_custom_walkby(
+        &mut self,
+        waypoints: &[(f32, f32)],
+        speed_mps: f32,
+        lighter_profile: bool,
+    ) -> Result<String, CoreError> {
+        let sc = simulate_custom_walkby(&self.floorplan, waypoints, speed_mps, lighter_profile)?;
+        let csv = export_custom_walkby_csv(&self.floorplan, waypoints, speed_mps, lighter_profile)?;
+        let first_ms = sc.frames.first().and_then(|f| f.log_ts_ms).unwrap_or(0);
+        let last_ms = sc
+            .frames
+            .last()
+            .and_then(|f| f.log_ts_ms)
+            .unwrap_or(first_ms + 1_000)
+            .max(first_ms + 1_000);
+        let n_frames = sc.frames.len();
+        self.frames = sc.frames;
+        self.offline_nodes = sc.offline_nodes;
+        self.activity = sc.activity;
+        self.total_links = sc.total_links;
+        self.source = SourceKind::Synthetic;
+        self.span_ms = (first_ms, last_ms);
+        self.at_ms = first_ms + (last_ms - first_ms) / 3;
+        self.case = None;
+        self.last_sim_csv = Some(csv);
+        Ok(format!(
+            "simulated {n_frames} synthetic RTI frames across {} waypoints",
+            waypoints.len()
+        ))
     }
 
     /// Find the closest node ID within `0.45 m` of `(x_m, y_m)`.
@@ -651,7 +789,7 @@ impl HomeSession {
                 total_links: self.total_links,
                 transparent_room_bg: self.transparent_bg,
                 selected_node_id: self.selected_node_id,
-                show_links: true,
+                show_links: self.show_links,
                 show_all_trails: false,
             },
         )
@@ -1203,6 +1341,203 @@ pub mod exports {
         home_play(|case| {
             let _ = case.give_up();
             None
+        })
+    }
+
+    /// Open the "Busy Evening" scenario (2 simultaneous crossing shadows).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_open_busy_evening() -> u32 {
+        run(|p| {
+            let sess = HomeSession::open_busy_evening()?;
+            let n = sess.frames.len();
+            p.home = Some(sess);
+            Ok(format!(
+                "Busy Evening: {n} synthetic frames (2 crossing shadows)"
+            ))
+        })
+    }
+
+    /// Toggle RF mesh link beam rendering.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_toggle_links(on: u32) -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            h.show_links = on != 0;
+            Ok(if h.show_links { "on" } else { "off" }.to_owned())
+        })
+    }
+
+    /// Add an interior wall segment from two canvas pixel points.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_add_wall_px(
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        width: u32,
+        height: u32,
+    ) -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let p0 = b.to_room_xy(x0, y0).ok_or_else(|| {
+                CoreError::Format("drag inside the floorplan to add a wall".to_owned())
+            })?;
+            let p1 = b.to_room_xy(x1, y1).ok_or_else(|| {
+                CoreError::Format("drag inside the floorplan to add a wall".to_owned())
+            })?;
+            h.add_wall(p0.0, p0.1, p1.0, p1.1)?;
+            Ok(format!("added wall ({} total)", h.floorplan.walls.len()))
+        })
+    }
+
+    /// Remove the most recently added wall.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_undo_wall() -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            if h.floorplan.walls.pop().is_some() {
+                Ok(format!("removed wall ({} left)", h.floorplan.walls.len()))
+            } else {
+                Err(CoreError::Format("no walls to remove".to_owned()))
+            }
+        })
+    }
+
+    /// Add a named zone from canvas drag corners; zone name is passed in `p.input`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_add_zone_px(
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        width: u32,
+        height: u32,
+        outside: u32,
+    ) -> u32 {
+        run(|p| {
+            let name = String::from_utf8(std::mem::take(&mut p.input))
+                .map_err(|_| CoreError::Format("zone name is not UTF-8".to_owned()))?;
+            let h = home(p)?;
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let p0 = b.to_room_xy(x0, y0).ok_or_else(|| {
+                CoreError::Format("drag inside the floorplan to draw a zone".to_owned())
+            })?;
+            let p1 = b.to_room_xy(x1, y1).ok_or_else(|| {
+                CoreError::Format("drag inside the floorplan to draw a zone".to_owned())
+            })?;
+            if (p1.0 - p0.0).abs() < 0.25 || (p1.1 - p0.1).abs() < 0.25 {
+                return Err(CoreError::Format(
+                    "drag a larger rectangle (>= 0.25 m on each side)".to_owned(),
+                ));
+            }
+            h.add_zone(name, p0.0, p0.1, p1.0, p1.1, outside != 0)?;
+            Ok(format!("added zone ({} total)", h.floorplan.zones.len()))
+        })
+    }
+
+    /// Remove the most recently added zone.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_undo_zone() -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            if h.floorplan.zones.pop().is_some() {
+                Ok(format!("removed zone ({} left)", h.floorplan.zones.len()))
+            } else {
+                Err(CoreError::Format("no zones to remove".to_owned()))
+            }
+        })
+    }
+
+    /// Calibrate floorplan meter scale from two canvas points and a known distance in meters.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_calibrate_scale_px(
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        known_m: f32,
+        width: u32,
+        height: u32,
+    ) -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let p0 = b
+                .to_room_xy(x0, y0)
+                .ok_or_else(|| CoreError::Format("click two points inside the map".to_owned()))?;
+            let p1 = b
+                .to_room_xy(x1, y1)
+                .ok_or_else(|| CoreError::Format("click two points inside the map".to_owned()))?;
+            let current_m = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+            h.calibrate_scale(current_m, known_m)
+        })
+    }
+
+    /// Simulate a custom walk-by path passed via `p.input` as `"W,H;x0,y0;x1,y1;..."`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_simulate_walkby(speed_mps: f32, lighter: u32) -> u32 {
+        run(|p| {
+            let raw = String::from_utf8(std::mem::take(&mut p.input))
+                .map_err(|_| CoreError::Format("waypoints are not UTF-8".to_owned()))?;
+            let mut parts = raw.split(';').filter(|s| !s.trim().is_empty());
+            let dims = parts
+                .next()
+                .ok_or_else(|| CoreError::Format("missing canvas dimensions".to_owned()))?;
+            let mut dim_it = dims.split(',');
+            let width: u32 = dim_it
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| CoreError::Format("bad canvas width".to_owned()))?;
+            let height: u32 = dim_it
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| CoreError::Format("bad canvas height".to_owned()))?;
+            let h = home(p)?;
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let mut pts = Vec::new();
+            for pair in parts {
+                let mut it = pair.split(',');
+                let px: f32 = it
+                    .next()
+                    .and_then(|s| s.trim().parse().ok())
+                    .ok_or_else(|| CoreError::Format("bad waypoint x".to_owned()))?;
+                let py: f32 = it
+                    .next()
+                    .and_then(|s| s.trim().parse().ok())
+                    .ok_or_else(|| CoreError::Format("bad waypoint y".to_owned()))?;
+                if let Some((xm, ym)) = b.to_room_xy(px, py) {
+                    pts.push((xm, ym));
+                }
+            }
+            h.run_custom_walkby(&pts, speed_mps, lighter != 0)
+        })
+    }
+
+    /// Write the last simulated walk-by RTI mesh CSV into `p.text`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_export_sim_csv() -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            h.last_sim_csv
+                .clone()
+                .ok_or_else(|| CoreError::Format("run a walk-by simulation first".to_owned()))
+        })
+    }
+
+    /// Write compact room dimensions & counts JSON into `p.text`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_dims_json() -> u32 {
+        run(|p| {
+            let fp = &home(p)?.floorplan;
+            Ok(format!(
+                "{{\"width_m\":{:.2},\"depth_m\":{:.2},\"nodes\":{},\"zones\":{},\"walls\":{}}}",
+                fp.room.width_m,
+                fp.room.depth_m,
+                fp.nodes.len(),
+                fp.zones.len(),
+                fp.walls.len()
+            ))
         })
     }
 }

@@ -8,29 +8,31 @@
 <meta name="color-scheme" content="dark">
 <title>SeeFi viewer</title>
 <style>
-:root { --bg:#14171b; --bar:#1b1f24; --line:#343b45; --text:#ddd9d0; --muted:#9ea6b2; --amber:#e8b04b; --green:#4dd08a; }
+:root { --bg:#14171b; --bar:#1b1f24; --dock:#161a20; --card:#1d2229; --line:#343b45; --text:#ddd9d0; --muted:#9ea6b2; --amber:#e8b04b; --cyan:#46c8e2; --green:#4dd08a; }
 * { box-sizing:border-box; }
 html, body { height:100%; margin:0; }
-body { display:flex; flex-direction:column; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, sans-serif; }
-header, .controls, #homebar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px; background:var(--bar); }
-header, #homebar { border-bottom:1px solid var(--line); }
+body { display:flex; flex-direction:column; background:var(--bg); color:var(--text); font:14px/1.42 system-ui, sans-serif; }
+header, .controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px; background:var(--bar); }
+header { border-bottom:1px solid var(--line); }
 h1 { margin:0 8px 0 0; font-size:17px; font-weight:600; }
-button, .file, select, input[type="number"], input[type="text"] { min-height:38px; padding:0 12px; border:1px solid var(--line); border-radius:6px; background:#242a31; color:var(--text); font:inherit; }
-button, .file, select { cursor:pointer; display:inline-flex; align-items:center; }
+button, .file, select, input[type="number"], input[type="text"] { min-height:34px; padding:0 10px; border:1px solid var(--line); border-radius:6px; background:#242a31; color:var(--text); font:inherit; }
+button, .file, select { cursor:pointer; display:inline-flex; align-items:center; justify-content:center; gap:4px; }
 button:hover, .file:hover { border-color:var(--muted); }
-button[aria-pressed="true"] { border-color:var(--amber); color:var(--amber); }
+button[aria-pressed="true"] { border-color:var(--amber); color:var(--amber); background:#2b261d; }
+button.primary { border-color:var(--amber); background:var(--amber); color:#14171b; font-weight:600; }
+button.primary:hover { filter:brightness(1.06); }
 .file { background:var(--amber); border-color:var(--amber); color:#14171b; font-weight:600; }
 .file.subtle { background:#242a31; border-color:var(--line); color:var(--text); font-weight:400; }
 .file input { position:absolute; width:1px; height:1px; opacity:0; }
-input[type="number"] { width:72px; padding:0 8px; }
-input[type="text"] { width:132px; padding:0 8px; }
+input[type="number"] { width:68px; padding:0 6px; }
+input[type="text"] { width:100%; padding:0 8px; }
 :focus-visible, .file:focus-within { outline:3px solid #7cb8ce; outline-offset:2px; }
-#status { margin:0; padding:6px 12px; color:var(--muted); overflow-wrap:anywhere; }
+#status { margin:0; padding:6px 12px; color:var(--muted); overflow-wrap:anywhere; border-bottom:1px solid #232830; }
 #status.error { color:#ffb4a2; }
-#case { padding:12px; border-bottom:1px solid var(--line); border-left:4px solid var(--amber); background:#1f1d1a; }
-#case h2 { margin:0 0 6px; font-size:12px; letter-spacing:.08em; color:var(--amber); font-weight:600; }
-#case p { margin:0 0 6px; max-width:68ch; font-size:16px; }
-#remark { color:var(--amber); min-height:1.45em; font-weight:600; }
+#case { padding:10px 12px; border-bottom:1px solid var(--line); border-left:4px solid var(--amber); background:#1f1d1a; }
+#case h2 { margin:0 0 4px; font-size:12px; letter-spacing:.08em; color:var(--amber); font-weight:600; }
+#case p { margin:0 0 4px; max-width:68ch; font-size:15px; }
+#remark { color:var(--amber); min-height:1.3em; font-weight:600; }
 #choices { display:flex; flex-wrap:wrap; gap:8px; }
 #choices button:first-child:not(.quiet) { border-color:var(--amber); }
 .quiet { border-color:transparent; background:none; color:var(--muted); text-decoration:underline; padding-left:0; }
@@ -40,27 +42,39 @@ input[type="text"] { width:132px; padding:0 8px; }
   #choices { grid-column:2; grid-row:1 / 4; align-self:center; }
 }
 [hidden] { display:none !important; }
-main { flex:1 0 320px; min-height:320px; position:relative; }
+#workspace { flex:1 0 360px; min-height:360px; display:flex; flex-direction:column; min-width:0; }
+main { flex:1 1 360px; min-height:360px; position:relative; min-width:0; background:#0b0f16; }
 canvas { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+#homeDock { background:var(--dock); border-top:1px solid var(--line); padding:10px; overflow:auto; display:flex; flex-direction:column; gap:10px; }
+@media (min-width:960px) {
+  #workspace.studio { flex-direction:row; }
+  #workspace.studio #homeDock { width:336px; flex:0 0 336px; border-top:0; border-left:1px solid var(--line); max-height:calc(100vh - 150px); }
+}
+.card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:9px; display:flex; flex-direction:column; gap:7px; }
+.card h3 { margin:0; font-size:11px; letter-spacing:.08em; color:var(--muted); text-transform:uppercase; }
+.row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.row > label { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted); }
+.toolGrid { display:grid; grid-template-columns:1fr 1fr; gap:5px; }
+.toolGrid button { font-size:12px; min-height:32px; padding:0 6px; }
+.hint { margin:0; font-size:12px; color:var(--muted); }
+#dimsSummary { font-size:12px; color:var(--cyan); font-variant-numeric:tabular-nums; }
 .controls { border-top:1px solid var(--line); }
 .controls label { flex:1 1 180px; display:flex; align-items:center; gap:10px; }
-#time { flex:1; min-width:80px; height:40px; accent-color:var(--amber); }
+#time { flex:1; min-width:80px; height:36px; accent-color:var(--amber); }
 #clock { min-width:5.5em; text-align:right; font-variant-numeric:tabular-nums; }
 .group { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
-.group button { min-width:44px; justify-content:center; }
-#homebar label { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:var(--muted); }
-#eventsPanel { max-height:210px; overflow:auto; border-top:1px solid var(--line); padding:8px 12px; background:#171b20; }
-#eventsPanel h3 { margin:0 0 6px; font-size:12px; letter-spacing:.08em; color:var(--muted); text-transform:uppercase; }
-#eventList { display:flex; flex-direction:column; gap:4px; }
-.evRow { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-.evRow button { min-height:30px; padding:2px 8px; font-size:13px; justify-content:flex-start; text-align:left; flex:1 1 280px; }
-.evRow input { min-height:30px; font-size:13px; flex:0 1 190px; }
+.group button { min-width:44px; }
+#eventList { display:flex; flex-direction:column; gap:5px; max-height:220px; overflow:auto; }
+.evRow { display:flex; flex-direction:column; gap:3px; padding:4px; border:1px solid #2b323b; border-radius:6px; background:#14181e; }
+.evRow button { min-height:28px; padding:3px 7px; font-size:12px; justify-content:flex-start; text-align:left; border-color:transparent; background:none; }
+.evRow button:hover { color:var(--amber); border-color:var(--line); }
+.evRow input { min-height:26px; font-size:12px; }
 details { padding:8px 12px; border-top:1px solid var(--line); }
-summary { cursor:pointer; min-height:28px; }
+summary { cursor:pointer; min-height:24px; }
 pre { overflow:auto; max-height:45vh; margin:8px 0 0; font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--muted); }
 dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:8px 0; }
 dt { font-weight:600; } dd { margin:0; color:var(--muted); }
-body.drop main::after { content:"Drop the recording or room.json here"; position:absolute; inset:12px; display:grid; place-items:center; border:2px dashed var(--amber); background:#14171bdd; font-size:20px; }
+body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here"; position:absolute; inset:12px; display:grid; place-items:center; border:2px dashed var(--amber); background:#14171bdd; font-size:20px; }
 </style>
 </head>
 <body>
@@ -77,26 +91,6 @@ body.drop main::after { content:"Drop the recording or room.json here"; position
     <button id="mono" type="button" aria-pressed="false">Mono</button>
   </span>
 </header>
-<div id="homebar" hidden>
-  <label>Preset
-    <select id="preset">
-      <option value="0">Ranch Home</option>
-      <option value="1">Apartment</option>
-      <option value="2">Lab Room</option>
-    </select>
-  </label>
-  <label class="file subtle">Upload diagram<input id="diagram" type="file" accept="image/png,image/jpeg,image/webp"></label>
-  <label>Opacity <input id="diagOpacity" type="range" min="0.1" max="1" step="0.05" value="0.55"></label>
-  <label>W(m) <input id="roomW" type="number" min="1.5" max="50" step="0.5" value="8"></label>
-  <label>D(m) <input id="roomD" type="number" min="1.5" max="50" step="0.5" value="6"></label>
-  <button id="applyDims" type="button">Set size</button>
-  <button id="covToggle" type="button" aria-pressed="false">Show coverage</button>
-  <button id="editNodes" type="button" aria-pressed="false">Edit sensors</button>
-  <button id="delNode" type="button">Remove node</button>
-  <input id="zoneName" type="text" placeholder="Zone name" aria-label="Zone name">
-  <button id="addZone" type="button">Add zone</button>
-  <button id="exportRoom" type="button">Export room.json</button>
-</div>
 <p id="status" role="status">Loading…</p>
 <section id="case" aria-label="Case" hidden>
   <h2 id="caseTitle">CASE 001: WHO KILLED MOVIE NIGHT?</h2>
@@ -104,13 +98,106 @@ body.drop main::after { content:"Drop the recording or room.json here"; position
   <p id="remark" role="status"></p>
   <div id="choices"></div>
 </section>
-<main>
-  <canvas id="view" tabindex="0" role="img" aria-label="Radio spectrum or home floorplan view. The Description section has text details."></canvas>
-</main>
-<section id="eventsPanel" hidden>
-  <h3>Activity Log (click an event to jump; notes stay local in this tab)</h3>
-  <div id="eventList"></div>
-</section>
+<div id="workspace">
+  <main>
+    <canvas id="view" tabindex="0" role="img" aria-label="Radio spectrum or home floorplan view. The Description section has text details."></canvas>
+  </main>
+  <aside id="homeDock" aria-label="Home Floorplan Studio" hidden>
+    <section class="card">
+      <h3>1. Scenario &amp; Floorplan</h3>
+      <div class="row">
+        <select id="preset" aria-label="Floorplan preset" style="flex:1">
+          <option value="0">Ranch Home (8 × 6 m)</option>
+          <option value="1">Apartment (6 × 5 m)</option>
+          <option value="2">Lab Room (6 × 5 m)</option>
+        </select>
+        <button id="busyEvening" type="button">Busy Evening</button>
+      </div>
+      <div class="row">
+        <label class="file subtle" style="flex:1">Upload diagram<input id="diagram" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml"></label>
+        <button id="clearDiag" type="button">Clear</button>
+      </div>
+      <div class="row">
+        <label style="flex:1">Opacity <input id="diagOpacity" type="range" min="0.1" max="1" step="0.05" value="0.55" style="flex:1;accent-color:var(--amber)"></label>
+      </div>
+      <div id="dimsSummary">8.0 × 6.0 m · 12 nodes · 7 zones</div>
+    </section>
+
+    <section class="card">
+      <h3>2. Interactive Tool</h3>
+      <div class="toolGrid" role="group" aria-label="Floorplan tool">
+        <button id="toolView" type="button" aria-pressed="true">View / Play</button>
+        <button id="toolSensors" type="button" aria-pressed="false">Sensors</button>
+        <button id="toolZone" type="button" aria-pressed="false">Draw Zone</button>
+        <button id="toolWall" type="button" aria-pressed="false">Draw Wall</button>
+        <button id="toolScale" type="button" aria-pressed="false">Calibrate Scale</button>
+        <button id="toolWalk" type="button" aria-pressed="false">Simulate Walk-By</button>
+      </div>
+      <p id="toolHint" class="hint">Play Case 002, drag the scrubber, or pick a drawing tool above.</p>
+
+      <div id="panelSensors" class="row" hidden>
+        <button id="delNode" type="button">Remove selected node</button>
+      </div>
+
+      <div id="panelZone" hidden style="display:flex;flex-direction:column;gap:6px">
+        <input id="zoneName" type="text" placeholder="Zone name (e.g. Front Porch)" aria-label="Zone name">
+        <div class="row">
+          <label><input id="zoneOutside" type="checkbox"> Outside ring (blind spot)</label>
+          <button id="undoZone" type="button">Undo</button>
+        </div>
+      </div>
+
+      <div id="panelWall" class="row" hidden>
+        <button id="undoWall" type="button">Undo last wall</button>
+      </div>
+
+      <div id="panelScale" hidden style="display:flex;flex-direction:column;gap:6px">
+        <div class="row">
+          <label>Known length (m) <input id="knownM" type="number" min="0.2" max="50" step="0.1" value="3.0"></label>
+          <button id="applyScale" type="button" class="primary">Apply</button>
+          <button id="clearScale" type="button">Reset</button>
+        </div>
+      </div>
+
+      <div id="panelWalk" hidden style="display:flex;flex-direction:column;gap:6px">
+        <div class="row">
+          <select id="walkProfile" aria-label="Shadow profile" style="flex:1">
+            <option value="1">Fast &amp; light (pet-sized)</option>
+            <option value="0">Heavier (adult walking)</option>
+          </select>
+        </div>
+        <div class="row">
+          <label style="flex:1">Speed <input id="walkSpeed" type="range" min="0.6" max="2.5" step="0.1" value="1.4" style="flex:1;accent-color:var(--amber)"><output id="walkSpeedOut">1.4 m/s</output></label>
+        </div>
+        <div class="row">
+          <button id="runWalk" type="button" class="primary" style="flex:1">Run Walk-By</button>
+          <button id="clearWalk" type="button">Clear</button>
+        </div>
+        <button id="exportSimCsv" type="button">Save simulated .csv</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>3. Overlays &amp; Size</h3>
+      <div class="row">
+        <button id="linksToggle" type="button" aria-pressed="true">RF Beams</button>
+        <button id="covToggle" type="button" aria-pressed="false">Coverage</button>
+        <button id="exportRoom" type="button">Save room.json</button>
+      </div>
+      <div class="row">
+        <label>W(m) <input id="roomW" type="number" min="1.5" max="50" step="0.5" value="8"></label>
+        <label>D(m) <input id="roomD" type="number" min="1.5" max="50" step="0.5" value="6"></label>
+        <button id="applyDims" type="button">Resize</button>
+      </div>
+    </section>
+
+    <section class="card" id="eventsPanel">
+      <h3>4. Activity Log</h3>
+      <p class="hint">Click an event to jump. Notes stay local in this tab.</p>
+      <div id="eventList"></div>
+    </section>
+  </aside>
+</div>
 <div class="controls">
   <button id="play" type="button">Play</button>
   <select id="speed" aria-label="Playback speed">
@@ -137,7 +224,7 @@ body.drop main::after { content:"Drop the recording or room.json here"; position
     <dt>Space</dt><dd>Play or pause</dd>
     <dt>?</dt><dd>This help</dd>
   </dl>
-  <p>Drag to move or reposition sensors, scroll or pinch to zoom. SeeFi @VERSION@.</p>
+  <p>Drag to move or reposition sensors, draw walls/zones, calibrate scale, or click waypoints to run a synthetic RTI walk-by directly in your browser. SeeFi @VERSION@.</p>
 </details>
 <script id="program" type="text/plain">@WASM_BASE64@</script>
 <script>
@@ -147,7 +234,8 @@ const canvas = $("view"), pen = canvas.getContext("2d");
 const overlayCanvas = document.createElement("canvas"), overlayPen = overlayCanvas.getContext("2d");
 let core, mode = 0, mono = 0, playing = false, queued = false, last = 0, at = 0, open = false;
 let inCase = false, inHomeCase = false, target = null, pressed = null;
-let homeOpen = false, coverageOn = false, editMode = false, dragNodeId = -1;
+let homeOpen = false, coverageOn = false, linksOn = true, tool = "view", dragNodeId = -1;
+let dragStart = null, dragCur = null, scalePts = [], walkPts = [];
 let diagramBitmap = null, diagramOpacity = 0.55;
 let playSpeed = 1;
 const notes = new Map();
@@ -173,11 +261,64 @@ function guard(work) {
     return 0;
   }
 }
+function syncDims() {
+  if (!core || !homeOpen || !core.seefi_home_dims_json()) return;
+  try {
+    const d = JSON.parse(text());
+    $("roomW").value = d.width_m.toFixed(1);
+    $("roomD").value = d.depth_m.toFixed(1);
+    $("dimsSummary").textContent = `${d.width_m.toFixed(1)} × ${d.depth_m.toFixed(1)} m · ${d.nodes} nodes · ${d.zones} zones · ${d.walls} walls`;
+  } catch {}
+}
+function downloadText(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
 function size() {
   const box = canvas.getBoundingClientRect();
   const scale = Math.max(1, 520 / Math.max(1, box.width));
   const w = Math.min(1920, Math.max(320, Math.round(box.width * scale)));
   return [w, Math.min(1400, Math.max(240, Math.round(w * box.height / Math.max(1, box.width))))];
+}
+function drawToolOverlay() {
+  if (mode !== 2) return;
+  pen.save();
+  if (tool === "zone" && dragStart && dragCur) {
+    const x = Math.min(dragStart[0], dragCur[0]), y = Math.min(dragStart[1], dragCur[1]);
+    const rw = Math.abs(dragCur[0] - dragStart[0]), rh = Math.abs(dragCur[1] - dragStart[1]);
+    pen.strokeStyle = $("zoneOutside").checked ? "#9ea6b2" : "#46c8e2";
+    pen.fillStyle = $("zoneOutside").checked ? "rgba(110,118,134,0.22)" : "rgba(70,200,226,0.18)";
+    pen.lineWidth = 2; pen.setLineDash([6, 4]);
+    pen.fillRect(x, y, rw, rh); pen.strokeRect(x, y, rw, rh);
+  }
+  if (tool === "wall" && dragStart && dragCur) {
+    pen.strokeStyle = "#e8b04b"; pen.lineWidth = 3; pen.setLineDash([5, 4]);
+    pen.beginPath(); pen.moveTo(dragStart[0], dragStart[1]); pen.lineTo(dragCur[0], dragCur[1]); pen.stroke();
+  }
+  if (tool === "scale" && scalePts.length) {
+    pen.strokeStyle = "#4dd08a"; pen.fillStyle = "#4dd08a"; pen.lineWidth = 2;
+    for (const [x, y] of scalePts) { pen.beginPath(); pen.arc(x, y, 5, 0, Math.PI * 2); pen.fill(); }
+    if (scalePts.length === 2) {
+      pen.setLineDash([6, 3]);
+      pen.beginPath(); pen.moveTo(scalePts[0][0], scalePts[0][1]); pen.lineTo(scalePts[1][0], scalePts[1][1]); pen.stroke();
+    }
+  }
+  if (tool === "walk" && walkPts.length) {
+    pen.strokeStyle = "#e8b04b"; pen.fillStyle = "#e8b04b"; pen.lineWidth = 2.5;
+    pen.beginPath();
+    walkPts.forEach(([x, y], i) => i ? pen.lineTo(x, y) : pen.moveTo(x, y));
+    pen.stroke();
+    walkPts.forEach(([x, y], i) => {
+      pen.beginPath(); pen.arc(x, y, 6, 0, Math.PI * 2); pen.fill();
+      pen.fillStyle = "#14171b"; pen.font = "bold 9px system-ui"; pen.textAlign = "center"; pen.textBaseline = "middle";
+      pen.fillText(String(i + 1), x, y + 0.5);
+      pen.fillStyle = "#e8b04b";
+    });
+  }
+  pen.restore();
 }
 function draw() {
   queued = false;
@@ -206,6 +347,7 @@ function draw() {
       } else {
         pen.putImageData(new ImageData(new Uint8ClampedArray(core.memory.buffer, core.seefi_image(), w * h * 4), w, h), 0, 0);
       }
+      drawToolOverlay();
       return;
     }
     if (!core.seefi_draw(mode === 1 ? 1 : 0, w, h, mono)) return say(text(), true);
@@ -216,11 +358,7 @@ function draw() {
 function redraw() { if (!queued) { queued = true; requestAnimationFrame(draw); } }
 function startMs() { return mode === 2 ? core.seefi_home_start_ms() : core.seefi_start_ms(); }
 function endMs() { return mode === 2 ? core.seefi_home_end_ms() : core.seefi_end_ms(); }
-function syncSliderBounds() {
-  const s = $("time");
-  s.min = startMs();
-  s.max = endMs();
-}
+function syncSliderBounds() { const s = $("time"); s.min = startMs(); s.max = endMs(); }
 function seek(ms) {
   const start = startMs(), end = endMs();
   at = Math.min(end, Math.max(start, ms));
@@ -252,7 +390,7 @@ function renderEvents() {
   try { list = JSON.parse(text()); } catch { list = []; }
   const host = $("eventList");
   if (!list.length) {
-    host.replaceChildren(Object.assign(document.createElement("p"), { textContent: "No zone events yet. Load a replay CSV or open Case 002." }));
+    host.replaceChildren(Object.assign(document.createElement("p"), { className: "hint", textContent: "No zone events yet. Open Case 002, Busy Evening, a CSV replay, or run a Walk-By simulation." }));
     return;
   }
   host.replaceChildren(...list.map((ev, idx) => {
@@ -261,7 +399,7 @@ function renderEvents() {
     const sec = (ev.ts_ms / 1000).toFixed(1);
     const jump = Object.assign(document.createElement("button"), {
       type: "button",
-      textContent: "T+" + sec + "s  " + ev.text,
+      textContent: "T+" + sec + "s · " + ev.text,
       onclick: () => { setPlaying(false); seek(ev.ts_ms); }
     });
     const note = Object.assign(document.createElement("input"), {
@@ -274,9 +412,28 @@ function renderEvents() {
     return row;
   }));
 }
+function setTool(next) {
+  tool = next; dragStart = dragCur = null; dragNodeId = -1;
+  const map = { view: "toolView", sensors: "toolSensors", zone: "toolZone", wall: "toolWall", scale: "toolScale", walk: "toolWalk" };
+  for (const [k, id] of Object.entries(map)) $(id).setAttribute("aria-pressed", k === next);
+  $("panelSensors").hidden = next !== "sensors";
+  $("panelZone").hidden = next !== "zone";
+  $("panelWall").hidden = next !== "wall";
+  $("panelScale").hidden = next !== "scale";
+  $("panelWalk").hidden = next !== "walk";
+  const hints = {
+    view: "Play Case 002, drag the scrubber, or pick a drawing tool above.",
+    sensors: "Click empty floor to add a sensor. Drag a node to move it.",
+    zone: "Type a zone name, then click and drag a rectangle on the map.",
+    wall: "Click and drag across the floorplan to draw an interior wall.",
+    scale: "Click two endpoints of a known wall or doorway, enter meters, press Apply.",
+    walk: "Click 2+ waypoints across your floorplan, choose profile, press Run Walk-By."
+  };
+  $("toolHint").textContent = hints[next];
+  redraw();
+}
 function shown(name) {
-  open = true;
-  inCase = inHomeCase = false;
+  open = true; inCase = inHomeCase = false;
   $("case").hidden = true; $("status").hidden = false;
   setPlaying(false);
   $("text").textContent = text();
@@ -308,16 +465,26 @@ function homecase() {
   guard(() => {
     if (!core.seefi_home_open_case()) return say(text(), true);
     const first = text();
-    homeOpen = true;
-    setMode(2);
+    homeOpen = true; setTool("view"); setMode(2);
     inCase = false; inHomeCase = true;
     $("caseTitle").textContent = "CASE 002: WHO RAN TO THE FRONT WINDOW AT 2:14 PM?";
     $("case").hidden = false; $("status").hidden = false;
     say("Case 002: staged synthetic RTI physics. Real hallways are noisier.");
-    syncSliderBounds();
-    renderEvents();
+    syncSliderBounds(); syncDims(); renderEvents();
     seek(core.seefi_home_case_at_ms());
     scene(first, true);
+  });
+}
+function busyEvening() {
+  guard(() => {
+    if (!core.seefi_home_open_busy_evening()) return say(text(), true);
+    const msg = text();
+    homeOpen = true; inCase = inHomeCase = false;
+    $("case").hidden = true;
+    setMode(2); syncSliderBounds(); syncDims(); renderEvents();
+    say(msg);
+    seek(10000);
+    setPlaying(true);
   });
 }
 function scene(told, isHome) {
@@ -336,9 +503,8 @@ function scene(told, isHome) {
   $("choices").replaceChildren(...(buttons
     ? buttons.split("|").map((label, i) => add(label, () => move_on(() => pressFn(i), isHome)))
     : [add("I give up, show me", () => move_on(giveUpFn, isHome), true)]));
-  if (isHome) {
-    seek(core.seefi_home_case_at_ms());
-  } else {
+  if (isHome) seek(core.seefi_home_case_at_ms());
+  else {
     target = core.seefi_case_until_ms();
     if (matchMedia("(prefers-reduced-motion: reduce)").matches || target <= at) { seek(target); target = null; }
     else { last = performance.now(); requestAnimationFrame(roll); }
@@ -365,13 +531,12 @@ function setMode(m) {
   $("flat").setAttribute("aria-pressed", m === 0);
   $("land").setAttribute("aria-pressed", m === 1);
   $("homemap").setAttribute("aria-pressed", m === 2);
-  $("homebar").hidden = m !== 2;
-  $("eventsPanel").hidden = m !== 2;
+  $("homeDock").hidden = m !== 2;
+  $("workspace").classList.toggle("studio", m === 2);
   if (m === 2) {
     if (!homeOpen) { guard(() => core.seefi_home_open_preset(+$("preset").value)); homeOpen = true; }
-    syncSliderBounds();
-    renderEvents();
-    $("text").textContent = "Home Map mode: upload a floorplan diagram, toggle coverage, place sensors, or replay an RTI mesh CSV.";
+    syncSliderBounds(); syncDims(); renderEvents();
+    $("text").textContent = "Home Floorplan Studio: upload a building diagram, calibrate scale, draw zones/walls, place sensors, or simulate a synthetic RTI walk-by directly in your browser.";
   }
   redraw();
 }
@@ -395,13 +560,8 @@ async function openFiles(list) {
       }
       if (isHomeInput) {
         if (core.seefi_home_open_files()) {
-          homeOpen = true;
-          inCase = inHomeCase = false;
-          $("case").hidden = true;
-          setMode(2);
-          syncSliderBounds();
-          seek(startMs());
-          renderEvents();
+          homeOpen = true; inCase = inHomeCase = false; $("case").hidden = true;
+          setMode(2); syncSliderBounds(); syncDims(); seek(startMs()); renderEvents();
           say(text());
         } else say("Could not open home map file: " + text(), true);
       } else if (core.seefi_open()) shown(files.map(f => f.name).join(", "));
@@ -424,6 +584,7 @@ $("file").onchange = e => { openFiles(e.target.files); e.target.value = ""; };
 $("example").onclick = example;
 $("mystery").onclick = mystery;
 $("homecase").onclick = homecase;
+$("busyEvening").onclick = busyEvening;
 $("flat").onclick = () => { inHomeCase = false; setMode(0); };
 $("land").onclick = () => { inHomeCase = false; setMode(1); };
 $("homemap").onclick = () => { inCase = false; setMode(2); };
@@ -435,32 +596,46 @@ $("in").onclick = () => zoom(mode === 1 ? 1 / 1.25 : 0.5);
 $("out").onclick = () => zoom(mode === 1 ? 1.25 : 2);
 $("all").onclick = () => { if (mode !== 2) { core.seefi_reset(); redraw(); } };
 
+$("toolView").onclick = () => setTool("view");
+$("toolSensors").onclick = () => setTool("sensors");
+$("toolZone").onclick = () => setTool("zone");
+$("toolWall").onclick = () => setTool("wall");
+$("toolScale").onclick = () => setTool("scale");
+$("toolWalk").onclick = () => setTool("walk");
+
 $("preset").onchange = e => {
   if (!core) return;
-  inHomeCase = false; $("case").hidden = true;
+  inHomeCase = false; $("case").hidden = true; walkPts = []; scalePts = [];
   if (guard(() => core.seefi_home_open_preset(+e.target.value))) {
-    homeOpen = true; coverageOn = false;
+    homeOpen = true; coverageOn = false; linksOn = true;
     $("covToggle").setAttribute("aria-pressed", false);
+    $("linksToggle").setAttribute("aria-pressed", true);
     say("Loaded preset: " + text());
-    syncSliderBounds(); renderEvents(); seek(0);
+    syncSliderBounds(); syncDims(); renderEvents(); seek(0);
   }
 };
 $("diagram").onchange = async e => {
-  const f = e.target.files[0];
-  e.target.value = "";
+  const f = e.target.files[0]; e.target.value = "";
   if (!f) return;
   try {
     diagramBitmap = await createImageBitmap(f);
-    say("Loaded floorplan diagram locally (" + diagramBitmap.width + "×" + diagramBitmap.height + " px).");
+    say("Loaded floorplan diagram locally (" + diagramBitmap.width + "×" + diagramBitmap.height + " px). Use Calibrate Scale to set real meters.");
     redraw();
   } catch (err) { say("Could not decode image: " + err.message, true); }
 };
+$("clearDiag").onclick = () => { diagramBitmap = null; say("Cleared uploaded diagram."); redraw(); };
 $("diagOpacity").oninput = e => { diagramOpacity = +e.target.value; redraw(); };
 $("applyDims").onclick = () => {
   if (!homeOpen) return;
   const w = +$("roomW").value, d = +$("roomD").value;
-  if (guard(() => core.seefi_home_set_dims(w, d))) { say("Room size updated to " + w + " × " + d + " m."); redraw(); }
+  if (guard(() => core.seefi_home_set_dims(w, d))) { syncDims(); say("Room size updated to " + w + " × " + d + " m."); redraw(); }
   else say(text(), true);
+};
+$("linksToggle").onclick = () => {
+  linksOn = !linksOn;
+  $("linksToggle").setAttribute("aria-pressed", linksOn);
+  guard(() => core.seefi_home_toggle_links(linksOn ? 1 : 0));
+  redraw();
 };
 $("covToggle").onclick = () => {
   coverageOn = !coverageOn;
@@ -472,33 +647,54 @@ $("covToggle").onclick = () => {
     redraw();
   }, 10);
 };
-$("editNodes").onclick = () => {
-  editMode = !editMode;
-  $("editNodes").setAttribute("aria-pressed", editMode);
-  say(editMode ? "Edit sensors: click empty room to add a node, drag an existing node to move it." : "Sensor edit mode off.");
-};
 $("delNode").onclick = () => {
-  if (guard(() => core.seefi_home_remove_selected_node())) { say(text()); redraw(); }
+  if (guard(() => core.seefi_home_remove_selected_node())) { syncDims(); say(text()); redraw(); }
   else say(text(), true);
 };
-$("addZone").onclick = () => {
-  const name = $("zoneName").value.trim();
-  if (!name) return say("Enter a zone name first.", true);
-  putInputStr(name + "|-1|-1|1|1|0");
-  if (guard(() => core.seefi_home_add_zone())) {
-    $("zoneName").value = "";
-    say("Added zone '" + name + "' near center (export room.json to adjust bounds).");
-    redraw();
+$("undoZone").onclick = () => {
+  if (guard(() => core.seefi_home_undo_zone())) { syncDims(); say(text()); redraw(); }
+  else say(text(), true);
+};
+$("undoWall").onclick = () => {
+  if (guard(() => core.seefi_home_undo_wall())) { syncDims(); say(text()); redraw(); }
+  else say(text(), true);
+};
+$("clearScale").onclick = () => { scalePts = []; redraw(); };
+$("applyScale").onclick = () => {
+  if (scalePts.length < 2) return say("Click two points on the map first.", true);
+  const km = +$("knownM").value;
+  if (guard(() => core.seefi_home_calibrate_scale_px(scalePts[0][0], scalePts[0][1], scalePts[1][0], scalePts[1][1], km, canvas.width, canvas.height))) {
+    scalePts = []; syncDims(); say(text()); redraw();
   } else say(text(), true);
+};
+$("walkSpeed").oninput = e => { $("walkSpeedOut").textContent = (+e.target.value).toFixed(1) + " m/s"; };
+$("clearWalk").onclick = () => { walkPts = []; redraw(); };
+$("runWalk").onclick = () => {
+  if (walkPts.length < 2) return say("Click at least 2 waypoints on your floorplan first.", true);
+  const speed = +$("walkSpeed").value || 1.4;
+  const lighter = +$("walkProfile").value;
+  const payload = canvas.width + "," + canvas.height + ";" + walkPts.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)).join(";");
+  putInputStr(payload);
+  say("Running Wilson–Patwari RTI physics in WebAssembly…");
+  setTimeout(() => {
+    if (guard(() => core.seefi_home_simulate_walkby(speed, lighter))) {
+      inHomeCase = false; $("case").hidden = true;
+      syncSliderBounds(); renderEvents();
+      say(text() + " (synthetic — press Play to replay).");
+      seek(startMs());
+      setPlaying(true);
+    } else say(text(), true);
+  }, 10);
+};
+$("exportSimCsv").onclick = () => {
+  if (!guard(() => core.seefi_home_export_sim_csv())) return say(text(), true);
+  downloadText("walkby-mesh.csv", text(), "text/csv");
+  say("Saved simulated walkby-mesh.csv locally.");
 };
 $("exportRoom").onclick = () => {
   if (!guard(() => core.seefi_home_export_json())) return say(text(), true);
-  const blob = new Blob([text()], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url; a.download = "room.json"; a.click();
-  URL.revokeObjectURL(url);
-  say("Exported room.json locally.");
+  downloadText("room.json", text(), "application/json");
+  say("Saved room.json locally.");
 };
 
 addEventListener("keydown", e => {
@@ -527,21 +723,30 @@ canvas.onpointerdown = e => {
   canvas.setPointerCapture(e.pointerId);
   fingers.set(e.pointerId, [e.clientX, e.clientY]);
   pressed = fingers.size === 1 ? [e.clientX, e.clientY] : null;
-  if (mode === 2 && editMode && core) {
+  if (mode === 2 && core) {
     const px = share(e.clientX) * canvas.width, py = shareY(e.clientY) * canvas.height;
-    dragNodeId = core.seefi_home_hit_node_px(px, py, canvas.width, canvas.height);
-    redraw();
+    if (tool === "sensors") {
+      dragNodeId = core.seefi_home_hit_node_px(px, py, canvas.width, canvas.height);
+      redraw();
+    } else if (tool === "zone" || tool === "wall") {
+      dragStart = [px, py]; dragCur = [px, py]; redraw();
+    }
   }
 };
 canvas.onpointermove = e => {
   if (!core) return;
   const was = fingers.get(e.pointerId), box = canvas.getBoundingClientRect();
-  if (mode === 2 && editMode && dragNodeId >= 0 && was) {
+  if (mode === 2 && was) {
     const px = share(e.clientX) * canvas.width, py = shareY(e.clientY) * canvas.height;
-    core.seefi_home_move_node_px(dragNodeId, px, py, canvas.width, canvas.height);
-    fingers.set(e.pointerId, [e.clientX, e.clientY]);
-    redraw();
-    return;
+    if (tool === "sensors" && dragNodeId >= 0) {
+      core.seefi_home_move_node_px(dragNodeId, px, py, canvas.width, canvas.height);
+      fingers.set(e.pointerId, [e.clientX, e.clientY]);
+      redraw(); return;
+    }
+    if ((tool === "zone" || tool === "wall") && dragStart) {
+      dragCur = [px, py]; fingers.set(e.pointerId, [e.clientX, e.clientY]);
+      redraw(); return;
+    }
   }
   if (!was) {
     if (e.pointerType === "mouse" && mode === 0) { core.seefi_cursor(share(e.clientX) * canvas.width, canvas.width); redraw(); }
@@ -557,14 +762,43 @@ canvas.onpointermove = e => {
 };
 canvas.onpointerup = e => {
   fingers.delete(e.pointerId);
+  const px = share(e.clientX) * canvas.width, py = shareY(e.clientY) * canvas.height;
+  if (mode === 2 && (tool === "zone" || tool === "wall") && dragStart) {
+    const s = dragStart; dragStart = dragCur = null;
+    if (Math.hypot(px - s[0], py - s[1]) >= 8) {
+      if (tool === "zone") {
+        const name = $("zoneName").value.trim() || "Zone";
+        putInputStr(name);
+        if (guard(() => core.seefi_home_add_zone_px(s[0], s[1], px, py, canvas.width, canvas.height, $("zoneOutside").checked ? 1 : 0))) {
+          $("zoneName").value = ""; syncDims(); say(text());
+        } else say(text(), true);
+      } else {
+        if (guard(() => core.seefi_home_add_wall_px(s[0], s[1], px, py, canvas.width, canvas.height))) {
+          syncDims(); say(text());
+        } else say(text(), true);
+      }
+    }
+    redraw(); return;
+  }
   const wasDrag = dragNodeId >= 0;
   dragNodeId = -1;
   if (!pressed || Math.hypot(e.clientX - pressed[0], e.clientY - pressed[1]) > 8) return;
-  const px = share(e.clientX) * canvas.width, py = shareY(e.clientY) * canvas.height;
-  if (mode === 2 && editMode && !wasDrag) {
-    if (guard(() => core.seefi_home_add_node_px(px, py, canvas.width, canvas.height))) { say(text()); redraw(); }
+  if (mode === 2 && tool === "sensors" && !wasDrag) {
+    if (guard(() => core.seefi_home_add_node_px(px, py, canvas.width, canvas.height))) { syncDims(); say(text()); redraw(); }
     else say(text(), true);
     return;
+  }
+  if (mode === 2 && tool === "scale") {
+    if (scalePts.length >= 2) scalePts = [];
+    scalePts.push([px, py]);
+    say(scalePts.length === 1 ? "Click the second endpoint." : "Enter the known length in meters and press Apply.");
+    redraw(); return;
+  }
+  if (mode === 2 && tool === "walk") {
+    if (walkPts.length >= 16) return say("Maximum 16 waypoints reached. Click Run Walk-By or Clear.", true);
+    walkPts.push([px, py]);
+    say(walkPts.length + " waypoint(s) placed. Click Run Walk-By when ready.");
+    redraw(); return;
   }
   if (mode === 2 && inHomeCase) {
     move_on(() => core.seefi_home_case_tap(px, py, canvas.width, canvas.height), true);
@@ -574,7 +808,7 @@ canvas.onpointerup = e => {
   if (mode === 1) { setMode(0); $("remark").textContent = "Clues are on the flat picture. Here it is."; return; }
   move_on(() => core.seefi_case_tap(px, py, canvas.width, canvas.height), false);
 };
-canvas.onpointercancel = e => { fingers.delete(e.pointerId); dragNodeId = -1; };
+canvas.onpointercancel = e => { fingers.delete(e.pointerId); dragNodeId = -1; dragStart = dragCur = null; };
 canvas.onpointerleave = () => { if (core && !fingers.size && mode === 0) { core.seefi_cursor(-1, canvas.width); redraw(); } };
 canvas.addEventListener("wheel", e => { e.preventDefault(); if (core) zoom(Math.exp(Math.sign(e.deltaY) * 0.2), across(e.clientX)); }, { passive: false });
 

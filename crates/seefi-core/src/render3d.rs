@@ -1738,7 +1738,7 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
         2 => "Mode 3: [V] 2D floorplan  ·  [X] replay speed (1x/2x/5x/10x)",
         5 => "Sweep 3D Wi-Fi Holography ASM focus depth R (1.10 - 2.90 m)",
         6 => "Mode 7: [C] cycle CAF (PRE-ECA/ECA/CLEAN) · [F] cycle fixture",
-        _ => "Shift 2D display scale bounds +/- 5 dB · [B] live Wi-Fi band",
+        _ => "Live Wi-Fi: [B] band · [A] advisor HUD · +/- 5 dB bounds",
     };
 
     let rows: [(&str, &str); 12] = [
@@ -1764,11 +1764,8 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
             "D  /  L",
             "Toggle Peak vs. Linear-RMS  /  Toggle Locked vs. Auto scale",
         ),
-        (
-            "C  /  F",
-            "Mode 7 Radar: cycle CAF stage  /  cycle mechanical fixture",
-        ),
-        ("B", "Live OS Wi-Fi mode: cycle band (2.4 -> 5 -> 6 GHz)"),
+        ("V  /  X", "Mode 3: 2D floorplan  /  replay speed (1x-10x)"),
+        ("B  /  A", "Live Wi-Fi: cycle band  /  channel advisor HUD"),
         ("[ / ]", mode_note),
         (
             "S  /  R",

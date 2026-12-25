@@ -58,4 +58,36 @@ assert.match(text(), /Front Window/);
 assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
 assert.equal(core.seefi_home_set_transparent(1), undefined);
 assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
-console.log(`PASS: browser viewer matches reference (${REFERENCE}), imports nothing, and Home Map + Case 002 work`);
+
+// Wave 46 studio exports: busy evening, RF links, wall/zone draw, scale calibration, custom walk-by & CSV export
+const putStr = s => {
+  const b = new TextEncoder().encode(s);
+  const at = core.seefi_input(b.length);
+  new Uint8Array(core.memory.buffer, at, b.length).set(b);
+};
+assert.equal(core.seefi_home_open_busy_evening(), 1, text());
+assert.match(text(), /Busy Evening/);
+assert.equal(core.seefi_home_toggle_links(0), 1, text());
+assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
+assert.equal(core.seefi_home_toggle_links(1), 1, text());
+assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
+
+assert.equal(core.seefi_home_add_wall_px(250, 220, 500, 220, 800, 600), 1, text());
+assert.equal(core.seefi_home_undo_wall(), 1, text());
+putStr("Nursery");
+assert.equal(core.seefi_home_add_zone_px(260, 240, 420, 380, 800, 600, 0), 1, text());
+assert.equal(core.seefi_home_undo_zone(), 1, text());
+assert.equal(core.seefi_home_dims_json(), 1, text());
+const dimsBefore = JSON.parse(text());
+assert.equal(core.seefi_home_calibrate_scale_px(200, 300, 400, 300, 5.0, 800, 600), 1, text());
+assert.equal(core.seefi_home_dims_json(), 1, text());
+const dimsAfter = JSON.parse(text());
+assert.ok(Math.abs(dimsAfter.width_m - dimsBefore.width_m) > 0.1, "scale calibration must resize room");
+
+putStr("800,600;240,260;400,300;540,340");
+assert.equal(core.seefi_home_simulate_walkby(1.3, 1), 1, text());
+assert.match(text(), /simulated/);
+assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
+assert.equal(core.seefi_home_export_sim_csv(), 1, text());
+assert.match(text(), /ts_ms,tx_id,rx_id,rssi_dbm/);
+console.log(`PASS: browser viewer matches reference (${REFERENCE}), imports nothing, and Home Studio + Case 002 + Walk-By Sim work`);
