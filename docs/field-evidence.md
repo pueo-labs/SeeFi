@@ -386,4 +386,17 @@ Sections 3 and 4 used earlier versions of the detector. To repeat them exactly, 
 
 `field-rti` also prints the results of the old fixed threshold and the planner's prediction for comparison.
 
+## Dataset readiness
+
+Every parser below is pure Rust (zero external crates), enforces byte/element caps, and drops MAC addresses, SSIDs, and `device_id` fields at the ingest boundary. Unseen holdout datasets remain untouched until their pre-registered scoring step.
+
+| Format | Parser module | Used by | Status |
+|---|---|---|---|
+| Nexmon `.pcap` / 3DO / Wallhack `.mat` | `mat_file.rs`, `field_csi.rs` | `seefi field-csi` | Tested on 3DO & Wallhack |
+| ESP32 `CSI_DATA` CSV | `csi_frame.rs`, `live_csi.rs` | `seefi watch-motion`, `seefi live-csi`, `seefi home-test` | Tested & ready |
+| ESPectre HTTP V8 stream | `espectre.rs` | `seefi watch-motion --espectre`, `seefi live-csi --espectre` | Loopback verified |
+| NumPy `.npz` / `.npy` (stored & deflate) | `npz_csi.rs` | `seefi watch-motion`, `seefi home-test score` | Foundation ready for `#23` (CSIBench unseen data untouched) |
+| RTI mesh CSV / NDJSON | `rti_ingest.rs` | `seefi room-replay`, `seefi-ui --live-rti`, browser viewer | Tested on UWB/Utah/Antwerp & synthetic |
+| SigMF, HackRF Sweep CSV, RTL-Power CSV | `sigmf.rs`, `hackrf_sweep.rs`, `rtl_power.rs` | `seefi`, `seefi-ui`, browser viewer | Parity verified (`e1ded22363751f46`) |
+
 See also: [CSI offline verification](csi-offline-verification.md) · [Hardware guide](hardware-mesh-guide.md) · [Roadmap](roadmap.md)

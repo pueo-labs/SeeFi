@@ -291,7 +291,7 @@ pub fn render_home_wifi_png(
     let panel_h = (height as i32 - 144) / 2;
     draw_band_bars(
         &mut fb,
-        "2.4 GHZ OVERLAPPING CHANNEL CONGESTION  (* = NON-OVERLAPPING 1 / 6 / 11)",
+        "2.4 GHZ OVERLAPPING CHANNEL CONGESTION  (UNDERLINED = NON-OVERLAPPING 1 / 6 / 11)",
         &report.band_24,
         report.best_24_channel,
         true,
@@ -420,11 +420,7 @@ fn draw_band_bars(
             }
         }
         let is_std = mark_non_overlap && STANDARD_24_NON_OVERLAP.contains(&c.channel);
-        let ch_lbl = if is_std {
-            format!("{}*", c.channel)
-        } else {
-            format!("{}", c.channel)
-        };
+        let ch_lbl = format!("{}", c.channel);
         fb.draw_text_aa(
             (bx + bw / 2 - if ch_lbl.len() > 2 { 10 } else { 7 }) as f32,
             (base_y + 7) as f32,

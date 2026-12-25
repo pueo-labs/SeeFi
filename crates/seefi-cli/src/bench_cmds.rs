@@ -46,6 +46,9 @@ use seefi_core::layout::{FOUND_M, LayoutPlan, plan_layout, suggest_node};
 use seefi_core::live_csi::{CsiStreamLimits, LiveCsiStreamSummary, stream_esp_csi};
 use seefi_core::localize::{LocalizationAnchor, solve_ftm_3d};
 use seefi_core::motion::{DETECTOR_ID, MotionMonitor};
+use seefi_core::npz_csi::{
+    encode_npy_i8_2d, encode_npy_u64_1d, encode_stored_npz, looks_like_npz, parse_npz_csi_bytes,
+};
 use seefi_core::provenance::SourceKind;
 use seefi_core::ranging::{RangeEstimate, estimate_range, parse_measurement};
 use seefi_core::render::{RenderConfig, encode_apng, render_instrument};
@@ -245,13 +248,23 @@ pub fn cmd_watch_motion(args: &[String]) -> CmdResult {
         summary.frames_read as usize
     } else {
         let spec = crate::parse_flag_value(args, "--source-file").unwrap_or("-");
-        let (reader, _) = open_stream(spec)?;
-        let summary = stream_esp_csi(reader, source, 0, limits, |frame| {
-            monitor.push(frame).into_iter().for_each(&mut show);
-            Ok(())
-        })
-        .map_err(text)?;
-        summary.frames_ingested
+        if spec != "-" && spec.to_ascii_lowercase().ends_with(".npz") {
+            let bytes = fs::read(spec).map_err(|e| format!("failed to read {spec}: {e}"))?;
+            let frames = parse_npz_csi_bytes(&bytes, source).map_err(text)?;
+            let count = frames.len();
+            for frame in &frames {
+                monitor.push(frame).into_iter().for_each(&mut show);
+            }
+            count
+        } else {
+            let (reader, _) = open_stream(spec)?;
+            let summary = stream_esp_csi(reader, source, 0, limits, |frame| {
+                monitor.push(frame).into_iter().for_each(&mut show);
+                Ok(())
+            })
+            .map_err(text)?;
+            summary.frames_ingested
+        }
     };
     monitor.finish().into_iter().for_each(&mut show);
 
@@ -340,6 +353,8 @@ pub fn cmd_home_test(args: &[String]) -> CmdResult {
                 .map_err(|e| format!("failed to read {}: {e}", lbl_path.display()))?;
             let frames = if rec_bytes.starts_with(b"SEEFICS1") {
                 read_csi_session(&rec_bytes).map_err(text)?.session.frames
+            } else if looks_like_npz(&rec_bytes) {
+                parse_npz_csi_bytes(&rec_bytes, SourceKind::Replay).map_err(text)?
             } else {
                 let mut parsed = Vec::new();
                 let limits = CsiStreamLimits {
@@ -1833,8 +1848,16 @@ pub fn run_verify_home() -> CmdResult {
     if !apng_sample.windows(4).any(|w| w == b"acTL") {
         return Err("home APNG missing acTL chunk".to_owned());
     }
+    let npz_csi = encode_npy_i8_2d(2, 4, &[3, 4, 5, 12, 6, 8, 9, 12]);
+    let npz_ts = encode_npy_u64_1d(&[0, 50_000]);
+    let npz_blob =
+        encode_stored_npz(&[("csi_data.npy", &npz_csi), ("device_ticks_us.npy", &npz_ts)]);
+    let npz_frames = parse_npz_csi_bytes(&npz_blob, SourceKind::Replay).map_err(text)?;
+    if npz_frames.len() != 2 {
+        return Err("NPZ CSI round-trip failed".to_owned());
+    }
     println!(
-        "PASS: Home Floorplan Studio verified (case002_frames={}, events={}, summary_bytes={}, apng_bytes={}, wifi_24_pick=ch{}, espectre_v8=OK, home_test_receipt=OK)",
+        "PASS: Home Floorplan Studio verified (case002_frames={}, events={}, summary_bytes={}, apng_bytes={}, wifi_24_pick=ch{}, espectre_v8=OK, home_test_receipt=OK, npz_csi=OK)",
         case.scenario.frames.len(),
         case.scenario.activity.events.len(),
         summary.len(),

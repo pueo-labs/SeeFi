@@ -758,7 +758,7 @@ impl ActivityEvent {
                 peak_db,
                 ..
             } => format!(
-                "Shadow #{track_id} lingered in {zone} for {duration_s:.1} s (~{peak_db:.1} dB)"
+                "Shadow #{track_id} lingered in {zone} for {duration_s:.1} s ({peak_db:.1} dB)"
             ),
             Self::CoverageDegraded {
                 active_links,
@@ -782,10 +782,10 @@ pub fn shadow_descriptor(peak_db: f32, speed_mps: Option<f32>) -> String {
         "heavier"
     };
     match speed_mps {
-        Some(v) if v >= 1.25 => format!("{weight}, fast shadow (~{peak_db:.1} dB, {v:.1} m/s)"),
-        Some(v) if v >= 0.4 => format!("{weight} shadow (~{peak_db:.1} dB, {v:.1} m/s)"),
-        Some(v) => format!("{weight}, slow shadow (~{peak_db:.1} dB, {v:.1} m/s)"),
-        None => format!("{weight} shadow (~{peak_db:.1} dB)"),
+        Some(v) if v >= 1.25 => format!("{weight}, fast shadow ({peak_db:.1} dB, {v:.1} m/s)"),
+        Some(v) if v >= 0.4 => format!("{weight} shadow ({peak_db:.1} dB, {v:.1} m/s)"),
+        Some(v) => format!("{weight}, slow shadow ({peak_db:.1} dB, {v:.1} m/s)"),
+        None => format!("{weight} shadow ({peak_db:.1} dB)"),
     }
 }
 
@@ -1593,7 +1593,7 @@ pub fn render_home_summary_png(
                 fb.fill_circle_aa((sx + 18) as f32, cy + 4.0, 2.8, col, 0.94);
                 fb.draw_text_aa((sx + 26) as f32, cy, &ts, 8.0, 1.05, col, 0.96);
                 cy += 12.5;
-                for line in wrap_ascii(&ev.describe(), 40).into_iter().take(2) {
+                for line in wrap_ascii(&ev.describe(), 36).into_iter().take(3) {
                     if cy > max_y {
                         break;
                     }
@@ -1606,9 +1606,9 @@ pub fn render_home_summary_png(
                         tokens::TEXT_PRIMARY,
                         0.88,
                     );
-                    cy += 11.5;
+                    cy += 11.0;
                 }
-                cy += 7.0;
+                cy += 6.0;
             }
         }
     }
@@ -1807,12 +1807,29 @@ fn draw_home_map_onto(
                     .unwrap_or(0.0);
                 let (x0, y0) = b.to_px(na.x_m, na.y_m);
                 let (x1, y1) = b.to_px(nb.x_m, nb.y_m);
-                if delta_db > 0.75 {
-                    let t = ((delta_db - 0.75) / 3.0).clamp(0.0, 1.0);
-                    fb.draw_line_aa(x0, y0, x1, y1, 1.15 + t * 1.35, accent, 0.30 + t * 0.52);
+                let threshold_db = if cfg.show_all_trails { 2.4 } else { 0.75 };
+                if delta_db > threshold_db {
+                    let t = ((delta_db - threshold_db) / 3.0).clamp(0.0, 1.0);
+                    let w = if cfg.show_all_trails {
+                        0.85 + t * 1.15
+                    } else {
+                        1.15 + t * 1.35
+                    };
+                    let a = if cfg.show_all_trails {
+                        0.18 + t * 0.46
+                    } else {
+                        0.30 + t * 0.52
+                    };
+                    fb.draw_line_aa(x0, y0, x1, y1, w, accent, a);
                 } else {
-                    let alpha = if cfg.transparent_room_bg { 0.14 } else { 0.22 };
-                    fb.draw_line_aa(x0, y0, x1, y1, 0.75, Rgb8::new(0x28, 0x38, 0x4A), alpha);
+                    let alpha = if cfg.transparent_room_bg {
+                        0.12
+                    } else if cfg.show_all_trails {
+                        0.13
+                    } else {
+                        0.22
+                    };
+                    fb.draw_line_aa(x0, y0, x1, y1, 0.70, Rgb8::new(0x28, 0x38, 0x4A), alpha);
                 }
             }
         }
@@ -1956,15 +1973,19 @@ fn draw_home_map_onto(
             fb.draw_circle_ring_aa(px, py, r_px, 1.6, accent, 0.94);
             fb.fill_circle_aa(px, py, 5.5, accent, 0.98);
             let tag = format!("#{} {:.1}dB (UNCAL)", idx + 1, hs.peak_attenuation);
-            fb.draw_text_aa(
-                px + 8.0,
-                (py - 12.0).max(b.y as f32 + 4.0),
-                &tag,
-                8.5,
-                1.05,
-                accent,
-                0.96,
+            let tx = (px + 10.0).min((b.x + b.w - 110) as f32);
+            let ty = (py - 16.0).max(b.y as f32 + 4.0);
+            fb.fill_rounded_rect_aa(
+                tx as i32 - 3,
+                ty as i32 - 2,
+                (tag.len() as i32 * 6) + 8,
+                14,
+                3.0,
+                Rgb8::new(0x0B, 0x11, 0x1A),
+                0.82,
+                Some((accent, 0.65)),
             );
+            fb.draw_text_aa(tx + 1.0, ty + 1.0, &tag, 7.8, 1.02, accent, 0.98);
         }
     }
 

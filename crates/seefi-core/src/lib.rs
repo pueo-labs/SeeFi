@@ -40,6 +40,7 @@ pub mod live_hackrf;
 pub mod localize;
 pub mod mat_file;
 pub mod motion;
+pub mod npz_csi;
 pub mod palette;
 pub mod people;
 pub mod provenance;
