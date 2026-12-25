@@ -211,6 +211,89 @@ pub fn suggest_node(plan: &LayoutPlan, noise_db: f32) -> Result<(RtiNode, Layout
     Ok((places[i], best))
 }
 
+/// Place `count` (clamped to `4..=32`) sensor nodes evenly by arc length around a rectangular room perimeter.
+#[must_use]
+pub fn auto_ring_nodes(room: RtiRoomGeometry, count: usize) -> Vec<RtiNode> {
+    let n = count.clamp(4, 32);
+    let inset = 0.10_f32;
+    let hx = (room.width_m * 0.5 - inset).max(0.5);
+    let hy = (room.depth_m * 0.5 - inset).max(0.5);
+    let w = 2.0 * hx;
+    let d = 2.0 * hy;
+    let perim = 2.0 * (w + d);
+    (0..n)
+        .map(|i| {
+            let mut s = (i as f32 / n as f32) * perim;
+            let (x_m, y_m) = if s < w {
+                (-hx + s, -hy)
+            } else {
+                s -= w;
+                if s < d {
+                    (hx, -hy + s)
+                } else {
+                    s -= d;
+                    if s < w {
+                        (hx - s, hy)
+                    } else {
+                        s -= w;
+                        (-hx, hy - s.min(d))
+                    }
+                }
+            };
+            RtiNode {
+                id: i,
+                x_m,
+                y_m,
+                z_m: room.sensor_z_m,
+            }
+        })
+        .collect()
+}
+
+/// Single-threaded, WASM-safe perimeter search for one extra node maximizing mean coverage.
+pub fn suggest_node_sequential(
+    plan: &LayoutPlan,
+    noise_db: f32,
+    draws: usize,
+    step_m: f32,
+) -> Result<(RtiNode, LayoutPlan), CoreError> {
+    let step = step_m.clamp(0.5, 2.0);
+    let (hx, hy) = (plan.room.width_m / 2.0, plan.room.depth_m / 2.0);
+    let along = |half: f32| {
+        let n = ((half * 2.0) / step).round().max(1.0) as usize;
+        (0..n).map(move |i| ((i as f32 + 0.5) / n as f32 * 2.0 - 1.0) * half)
+    };
+    let id = plan.nodes.iter().map(|n| n.id + 1).max().unwrap_or(0);
+    let places: Vec<RtiNode> = along(hx)
+        .flat_map(|x| [(x, -hy), (x, hy)])
+        .chain(along(hy).flat_map(|y| [(-hx, y), (hx, y)]))
+        .filter(|(x, y)| {
+            plan.nodes
+                .iter()
+                .all(|n| (n.x_m - x).hypot(n.y_m - y) > 0.35)
+        })
+        .map(|(x_m, y_m)| RtiNode {
+            id,
+            x_m,
+            y_m,
+            z_m: plan.room.sensor_z_m,
+        })
+        .collect();
+    let mut best: Option<(RtiNode, LayoutPlan)> = None;
+    for candidate in places {
+        let mut nodes = plan.nodes.clone();
+        nodes.push(candidate);
+        let tried = plan_layout_with_draws(plan.room, &nodes, noise_db, draws)?;
+        if best
+            .as_ref()
+            .is_none_or(|(_, bp)| tried.mean_found() > bp.mean_found())
+        {
+            best = Some((candidate, tried));
+        }
+    }
+    best.ok_or_else(|| CoreError::Format("no free place left along the walls".to_owned()))
+}
+
 impl LayoutPlan {
     /// Chance to find a person, averaged over the room.
     #[must_use]
@@ -359,5 +442,35 @@ mod tests {
         assert_eq!(person_loss(&a, &b, (0.0, 0.0)), (16.77, 5.223));
         assert!(person_loss(&a, &b, (0.0, 0.3)).0 < 5.0);
         assert_eq!(person_loss(&a, &b, (0.0, 1.5)).1, 0.0);
+    }
+
+    #[test]
+    fn auto_ring_and_sequential_suggest_work_without_threads() {
+        let room = RtiRoomGeometry {
+            width_m: 4.0,
+            depth_m: 3.0,
+            partition_y_m: 1.5,
+            ..RtiRoomGeometry::default()
+        };
+        let ring = auto_ring_nodes(room, 8);
+        assert_eq!(ring.len(), 8);
+        assert!(
+            ring.iter()
+                .all(|n| n.x_m.abs() <= 2.0 && n.y_m.abs() <= 1.5)
+        );
+        let one_side: Vec<RtiNode> = [(-1.8, -1.4), (-0.6, -1.4), (0.6, -1.4), (1.8, -1.4)]
+            .into_iter()
+            .enumerate()
+            .map(|(id, (x_m, y_m))| RtiNode {
+                id,
+                x_m,
+                y_m,
+                z_m: 1.0,
+            })
+            .collect();
+        let plan = plan_layout_with_draws(room, &one_side, 0.5, 4).unwrap();
+        let (node, better) = suggest_node_sequential(&plan, 0.5, 4, 1.0).unwrap();
+        assert!(node.y_m > 0.0, "{node:?}");
+        assert!(better.mean_found() > plan.mean_found());
     }
 }

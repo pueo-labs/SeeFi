@@ -442,6 +442,581 @@ fn draw_band_bars(
     }
 }
 
+/// One measured Wi-Fi signal point on a home floorplan (survey CSV row).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WifiMapPoint {
+    /// X coordinate in meters (room-centered frame).
+    pub x_m: f32,
+    /// Y coordinate in meters.
+    pub y_m: f32,
+    /// Measured AP RSSI in dBm (approximate, scan list only).
+    pub rssi_dbm: f32,
+    /// Optional human-readable label (e.g., `"Couch"`, `"Desk"`).
+    pub label: Option<String>,
+}
+
+/// Room-level Wi-Fi signal health summary aggregated strictly from measured survey spots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomWifiHealth {
+    /// Floorplan zone name.
+    pub zone: String,
+    /// `true` if outside the interior floorplan ring.
+    pub outside_ring: bool,
+    /// Number of measured survey points inside this zone.
+    pub sample_count: usize,
+    /// Median measured RSSI in dBm (`None` when unmeasured).
+    pub median_rssi_dbm: Option<f32>,
+    /// Weakest measured RSSI in dBm (`None` when unmeasured).
+    pub min_rssi_dbm: Option<f32>,
+    /// Honest categorical label: `"STRONG"`, `"FAIR"`, `"WEAK"`, or `"UNMEASURED"`.
+    pub status: &'static str,
+}
+
+/// Parse a walk-around home Wi-Fi survey CSV (`x_m,y_m,rssi_dbm[,label]`).
+pub fn parse_wifi_survey_csv(text: &str) -> Result<Vec<WifiMapPoint>, CoreError> {
+    let mut pts = Vec::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() < 3 {
+            return Err(CoreError::Format(format!(
+                "Wi-Fi survey line {} needs x_m,y_m,rssi_dbm",
+                lineno + 1
+            )));
+        }
+        if lineno <= 2 && (cols[0].eq_ignore_ascii_case("x_m") || cols[0].eq_ignore_ascii_case("x"))
+        {
+            continue;
+        }
+        let x_m: f32 = cols[0]
+            .parse()
+            .map_err(|_| CoreError::Format(format!("invalid x_m on line {}", lineno + 1)))?;
+        let y_m: f32 = cols[1]
+            .parse()
+            .map_err(|_| CoreError::Format(format!("invalid y_m on line {}", lineno + 1)))?;
+        let rssi_dbm: f32 = cols[2]
+            .parse()
+            .map_err(|_| CoreError::Format(format!("invalid rssi_dbm on line {}", lineno + 1)))?;
+        if !x_m.is_finite()
+            || !y_m.is_finite()
+            || !rssi_dbm.is_finite()
+            || x_m.abs() > 50.0
+            || y_m.abs() > 50.0
+            || !(-110.0..=-10.0).contains(&rssi_dbm)
+        {
+            return Err(CoreError::Format(format!(
+                "Wi-Fi survey values out of bounds on line {}",
+                lineno + 1
+            )));
+        }
+        let label = cols
+            .get(3)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(20).collect());
+        pts.push(WifiMapPoint {
+            x_m,
+            y_m,
+            rssi_dbm,
+            label,
+        });
+        if pts.len() > 10_000 {
+            return Err(CoreError::Format(
+                "Wi-Fi survey exceeds 10,000 measurement rows".to_owned(),
+            ));
+        }
+    }
+    if pts.is_empty() {
+        return Err(CoreError::Format(
+            "Wi-Fi survey CSV contained no valid rows".to_owned(),
+        ));
+    }
+    Ok(pts)
+}
+
+/// Deterministic synthetic home Wi-Fi dead-zone survey (Dining intentionally left unmeasured).
+#[must_use]
+pub fn synthetic_home_wifi_survey(fp: &crate::home_map::HomeFloorplan) -> Vec<WifiMapPoint> {
+    let sx = fp.room.width_m / 8.0;
+    let sy = fp.room.depth_m / 6.0;
+    let pt = |x: f32, y: f32, rssi: f32, lbl: &str| WifiMapPoint {
+        x_m: x * sx,
+        y_m: y * sy,
+        rssi_dbm: rssi,
+        label: Some(lbl.to_owned()),
+    };
+    vec![
+        pt(-3.1, -2.0, -47.0, "Router"),
+        pt(-2.2, -1.3, -53.0, "Sofa"),
+        pt(-1.3, -2.1, -55.0, "TV"),
+        pt(-0.2, 0.3, -62.0, "Hall"),
+        pt(0.7, 0.9, -65.0, "Stairs"),
+        pt(0.3, 2.2, -68.0, "Window"),
+        pt(2.4, -2.0, -64.0, "Counter"),
+        pt(3.1, -0.8, -69.0, "Fridge"),
+        pt(-2.0, 1.4, -77.0, "Bed"),
+        pt(-3.2, 2.1, -83.0, "Corner"),
+    ]
+}
+
+/// Aggregate room-by-room Wi-Fi health from measured survey spots without guessing empty rooms.
+#[must_use]
+pub fn analyze_room_wifi_health(
+    fp: &crate::home_map::HomeFloorplan,
+    pts: &[WifiMapPoint],
+) -> Vec<RoomWifiHealth> {
+    fp.zones
+        .iter()
+        .map(|z| {
+            let mut vals: Vec<f32> = pts
+                .iter()
+                .filter(|p| z.contains(p.x_m, p.y_m))
+                .map(|p| p.rssi_dbm)
+                .collect();
+            if vals.is_empty() {
+                return RoomWifiHealth {
+                    zone: z.name.clone(),
+                    outside_ring: z.outside_ring,
+                    sample_count: 0,
+                    median_rssi_dbm: None,
+                    min_rssi_dbm: None,
+                    status: "UNMEASURED",
+                };
+            }
+            vals.sort_by(f32::total_cmp);
+            let min_rssi = vals[0];
+            let med = if vals.len().is_multiple_of(2) {
+                0.5 * (vals[vals.len() / 2 - 1] + vals[vals.len() / 2])
+            } else {
+                vals[vals.len() / 2]
+            };
+            let status = if med >= -60.0 {
+                "STRONG"
+            } else if med >= -75.0 {
+                "FAIR"
+            } else {
+                "WEAK"
+            };
+            RoomWifiHealth {
+                zone: z.name.clone(),
+                outside_ring: z.outside_ring,
+                sample_count: vals.len(),
+                median_rssi_dbm: Some(med),
+                min_rssi_dbm: Some(min_rssi),
+                status,
+            }
+        })
+        .collect()
+}
+
+/// Format plain-English room-by-room Wi-Fi dead-zone report.
+#[must_use]
+pub fn format_room_wifi_health(health: &[RoomWifiHealth]) -> String {
+    let mut out = String::from("SEEFI HOME WI-FI DEAD-ZONE SUMMARY\n");
+    for r in health {
+        if let (Some(med), Some(min)) = (r.median_rssi_dbm, r.min_rssi_dbm) {
+            let _ = writeln!(
+                out,
+                "  {:<22} {:<10} med {:>5.1} dBm  min {:>5.1} dBm  ({} spot(s))",
+                r.zone, r.status, med, min, r.sample_count
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  {:<22} UNMEASURED (0 spots; no estimate fabricated)",
+                r.zone
+            );
+        }
+    }
+    out.push_str(
+        "  Note: halos stay within 1.25 m of measured spots; unmeasured rooms stay blank.\n",
+    );
+    out
+}
+
+/// Serialize room-by-room Wi-Fi health to JSON.
+#[must_use]
+pub fn room_wifi_health_json(health: &[RoomWifiHealth]) -> String {
+    let mut s = String::from("[");
+    for (i, r) in health.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let med = r
+            .median_rssi_dbm
+            .map_or_else(|| "null".to_owned(), |v| format!("{v:.1}"));
+        let min = r
+            .min_rssi_dbm
+            .map_or_else(|| "null".to_owned(), |v| format!("{v:.1}"));
+        let esc: String = r
+            .zone
+            .chars()
+            .filter(|c| !c.is_control())
+            .flat_map(|c| if c == '"' { vec!['\\', '"'] } else { vec![c] })
+            .collect();
+        let _ = write!(
+            s,
+            "{{\"zone\":\"{esc}\",\"outside_ring\":{},\"samples\":{},\"median_rssi_dbm\":{med},\"min_rssi_dbm\":{min},\"status\":\"{}\"}}",
+            r.outside_ring, r.sample_count, r.status
+        );
+    }
+    s.push(']');
+    s
+}
+
+/// Render an honest room-by-room Wi-Fi dead-zone floorplan PNG with localized `<= 1.25 m` halos
+/// around measured spots and a right-hand `ROOM WI-FI HEALTH` sidebar (when `width >= 1000`).
+pub fn render_home_wifi_map_png(
+    fp: &crate::home_map::HomeFloorplan,
+    pts: &[WifiMapPoint],
+    health: &[RoomWifiHealth],
+    width: u32,
+    height: u32,
+    palette: PaletteKind,
+    source: crate::provenance::SourceKind,
+) -> Result<Vec<u8>, CoreError> {
+    if width < 640 || height < 420 {
+        return Err(CoreError::Render(
+            "home Wi-Fi map viewport must be at least 640x420 pixels".to_owned(),
+        ));
+    }
+    let mut fb = FrameBuffer::new(width, height, tokens::CHASSIS);
+    let sidebar_w = if width >= 1000 { 340u32 } else { 0u32 };
+    let map_w = width - sidebar_w;
+    let b = crate::home_map::home_map_plot_bounds(fp, map_w, height);
+    let border = Rgb8::new(0x36, 0x45, 0x5A);
+    let grid_col = Rgb8::new(0x1E, 0x27, 0x34);
+    let wall_col = Rgb8::new(0xC8, 0xC2, 0xB4);
+    let good = match palette {
+        PaletteKind::RadioLight => Rgb8::new(0x4D, 0xD0, 0x8A),
+        PaletteKind::Mono => Rgb8::new(0xE4, 0xE4, 0xE4),
+    };
+    let fair = match palette {
+        PaletteKind::RadioLight => tokens::AMBER_ACCENT,
+        PaletteKind::Mono => Rgb8::new(0xA6, 0xA6, 0xA6),
+    };
+    let weak = match palette {
+        PaletteKind::RadioLight => Rgb8::new(0xE0, 0x62, 0x62),
+        PaletteKind::Mono => Rgb8::new(0x64, 0x64, 0x64),
+    };
+    let color_for_rssi = |rssi: f32| {
+        if rssi >= -60.0 {
+            good
+        } else if rssi >= -75.0 {
+            fair
+        } else {
+            weak
+        }
+    };
+
+    fb.fill_rect(b.x, b.y, b.w, b.h, Rgb8::new(0x0C, 0x11, 0x19));
+    fb.stroke_rect(b.x - 1, b.y - 1, b.w + 2, b.h + 2, border);
+
+    let hx = fp.room.width_m * 0.5;
+    let hy = fp.room.depth_m * 0.5;
+    for gx in (-hx).floor() as i32..=hx.ceil() as i32 {
+        let (px, _) = b.to_px(gx as f32, 0.0);
+        let pi = px.round() as i32;
+        if pi > b.x && pi < b.x + b.w {
+            fb.vline(pi, b.y, b.y + b.h - 1, grid_col);
+        }
+    }
+    for gy in (-hy).floor() as i32..=hy.ceil() as i32 {
+        let (_, py) = b.to_px(0.0, gy as f32);
+        let pi = py.round() as i32;
+        if pi > b.y && pi < b.y + b.h {
+            fb.hline(b.x, b.x + b.w - 1, pi, grid_col);
+        }
+    }
+
+    // Localized IDW halos strictly within 1.25 m of measured survey points (zero global extrapolation).
+    const RADIUS_M: f32 = 1.25;
+    let step = 4i32;
+    let mut py = b.y;
+    while py < b.y + b.h {
+        let mut px = b.x;
+        while px < b.x + b.w {
+            if let Some((xm, ym)) = b.to_room_xy(px as f32 + 2.0, py as f32 + 2.0) {
+                let mut w_sum = 0.0_f32;
+                let mut rssi_sum = 0.0_f32;
+                let mut min_d = f32::INFINITY;
+                for p in pts {
+                    let d = (xm - p.x_m).hypot(ym - p.y_m);
+                    if d <= RADIUS_M {
+                        let w = 1.0 / (d * d + 0.08);
+                        w_sum += w;
+                        rssi_sum += w * p.rssi_dbm;
+                        min_d = min_d.min(d);
+                    }
+                }
+                if w_sum > 0.0 && min_d <= RADIUS_M {
+                    let est = rssi_sum / w_sum;
+                    let fade = (1.0 - min_d / RADIUS_M).clamp(0.0, 1.0);
+                    let alpha = fade * fade * 0.56;
+                    fb.fill_rect_alpha(px, py, step, step, color_for_rssi(est), alpha);
+                }
+            }
+            px += step;
+        }
+        py += step;
+    }
+
+    // Zones (blind spots hatched, zero-sample interior rooms marked UNMEASURED).
+    for z in &fp.zones {
+        let (p0x, p0y) = b.to_px(z.x_min, z.y_max);
+        let (p1x, p1y) = b.to_px(z.x_max, z.y_min);
+        let (x0, y0) = (p0x.round() as i32, p0y.round() as i32);
+        let (rw, rh) = (
+            (p1x - p0x).round().max(1.0) as i32,
+            (p1y - p0y).round().max(1.0) as i32,
+        );
+        if z.outside_ring {
+            fb.fill_rect_alpha(x0, y0, rw, rh, Rgb8::new(0x1E, 0x22, 0x2A), 0.55);
+            let mut sx = -rh;
+            while sx < rw {
+                let t_min = 0.max(-sx);
+                let t_max = (rh - 1).min((rw - 1) - sx);
+                if t_min < t_max {
+                    fb.draw_line_aa(
+                        (x0 + sx + t_min) as f32,
+                        (y0 + t_min) as f32,
+                        (x0 + sx + t_max) as f32,
+                        (y0 + t_max) as f32,
+                        1.0,
+                        Rgb8::new(0x5A, 0x64, 0x76),
+                        0.6,
+                    );
+                }
+                sx += 10;
+            }
+        }
+        fb.stroke_rect(x0, y0, rw, rh, Rgb8::new(0x2F, 0x3C, 0x4E));
+        let (cx, cy) = z.center();
+        let (lx, ly) = b.to_px(cx, cy);
+        let est_w = z.name.len() as f32 * 5.0;
+        fb.draw_text_aa(
+            (lx - est_w * 0.5).max(b.x as f32 + 4.0),
+            (ly - 6.0).clamp(b.y as f32 + 6.0, (b.y + b.h - 24) as f32),
+            &z.name,
+            8.2,
+            1.02,
+            tokens::TEXT_PRIMARY,
+            0.82,
+        );
+        let unmeasured = !z.outside_ring
+            && health
+                .iter()
+                .any(|h| h.zone == z.name && h.sample_count == 0);
+        if unmeasured {
+            fb.draw_text_aa(
+                (lx - 28.0).max(b.x as f32 + 4.0),
+                (ly + 6.0).clamp(b.y as f32 + 16.0, (b.y + b.h - 16) as f32),
+                "UNMEASURED",
+                7.2,
+                1.0,
+                tokens::TEXT_MUTED,
+                0.85,
+            );
+        }
+    }
+
+    // Outer room boundary & interior walls.
+    let (rx0, ry0) = b.to_px(-hx, hy);
+    let (rx1, ry1) = b.to_px(hx, -hy);
+    fb.stroke_rect(
+        rx0.round() as i32,
+        ry0.round() as i32,
+        (rx1 - rx0).round().max(1.0) as i32,
+        (ry1 - ry0).round().max(1.0) as i32,
+        wall_col,
+    );
+    for w in &fp.walls {
+        let (x0, y0) = b.to_px(w.x1, w.y1);
+        let (x1, y1) = b.to_px(w.x2, w.y2);
+        fb.draw_line_aa(x0, y0, x1, y1, 2.5, wall_col, 0.92);
+    }
+
+    // Survey measurement markers and compact dBm labels.
+    for p in pts {
+        let (px, py) = b.to_px(p.x_m, p.y_m);
+        let col = color_for_rssi(p.rssi_dbm);
+        fb.fill_circle_aa(px, py, 5.2, col, 0.98);
+        fb.draw_circle_ring_aa(px, py, 6.2, 1.1, Rgb8::new(0x0B, 0x0F, 0x16), 0.9);
+        let tag = format!("{:.0}", p.rssi_dbm);
+        fb.fill_rounded_rect_aa(
+            (px + 7.0) as i32,
+            (py - 8.0) as i32,
+            (tag.len() as i32 * 6) + 6,
+            13,
+            3.0,
+            Rgb8::new(0x0B, 0x11, 0x1A),
+            0.85,
+            Some((col, 0.65)),
+        );
+        fb.draw_text_aa(
+            px + 10.0,
+            py - 5.0,
+            &tag,
+            7.2,
+            1.0,
+            tokens::TEXT_PRIMARY,
+            0.96,
+        );
+    }
+
+    // 1.0 m scale bar (bottom-left).
+    let bar_px = b.scale.clamp(24.0, 140.0);
+    let meters = bar_px / b.scale.max(1.0);
+    let sbx = (b.x + 12) as f32;
+    let sby = (b.y + b.h - 11) as f32;
+    fb.draw_line_aa(sbx, sby, sbx + bar_px, sby, 1.5, wall_col, 0.9);
+    fb.draw_line_aa(sbx, sby - 4.0, sbx, sby + 2.0, 1.2, wall_col, 0.9);
+    fb.draw_line_aa(
+        sbx + bar_px,
+        sby - 4.0,
+        sbx + bar_px,
+        sby + 2.0,
+        1.2,
+        wall_col,
+        0.9,
+    );
+    fb.draw_text_aa(
+        sbx + bar_px + 6.0,
+        sby - 5.0,
+        &format!("{meters:.1} m"),
+        7.5,
+        1.0,
+        tokens::TEXT_MUTED,
+        0.92,
+    );
+
+    // Header & footer chrome.
+    fb.fill_rect(0, 0, width as i32, 38, tokens::BAR_BG);
+    fb.hline(0, width as i32 - 1, 38, border);
+    let badge = source.badge();
+    let badge_w = (badge.len() as i32 * 7 + 16).max(66);
+    fb.fill_rounded_rect_aa(
+        12,
+        9,
+        badge_w,
+        20,
+        4.0,
+        Rgb8::new(0x28, 0x22, 0x17),
+        0.95,
+        Some((fair, 0.85)),
+    );
+    fb.draw_text_aa(20.0, 14.5, badge, 8.6, 1.15, fair, 0.98);
+    fb.draw_text_aa(
+        (20 + badge_w) as f32,
+        14.0,
+        &format!(
+            "HOME WI-FI DEAD-ZONE MAP · {} · {} MEASURED SPOTS",
+            fp.name.to_uppercase(),
+            pts.len()
+        ),
+        9.2,
+        1.08,
+        tokens::TEXT_PRIMARY,
+        0.96,
+    );
+
+    if sidebar_w > 0 {
+        let sx = map_w as i32;
+        let sw = sidebar_w as i32;
+        fb.fill_rect(sx, 39, sw, height as i32 - 67, Rgb8::new(0x0E, 0x13, 0x1B));
+        fb.vline(sx, 39, height as i32 - 29, border);
+        fb.draw_text_aa(
+            (sx + 14) as f32,
+            52.0,
+            "ROOM WI-FI HEALTH",
+            9.0,
+            1.08,
+            tokens::TEXT_PRIMARY,
+            0.96,
+        );
+        fb.draw_text_aa(
+            (sx + 14) as f32,
+            68.0,
+            "STRONG >=-60 · FAIR -75..-60 · WEAK <-75",
+            7.2,
+            1.0,
+            tokens::TEXT_MUTED,
+            0.88,
+        );
+        fb.hline(sx + 12, sx + sw - 12, 82, Rgb8::new(0x25, 0x31, 0x42));
+        let mut cy = 96.0_f32;
+        for r in health {
+            if cy > height as f32 - 60.0 {
+                break;
+            }
+            let badge_col = match r.status {
+                "STRONG" => good,
+                "FAIR" => fair,
+                "WEAK" => weak,
+                _ => Rgb8::new(0x6E, 0x76, 0x86),
+            };
+            fb.fill_rounded_rect_aa(
+                sx + 14,
+                cy as i32,
+                74,
+                16,
+                3.0,
+                Rgb8::new(0x16, 0x1C, 0x26),
+                0.95,
+                Some((badge_col, 0.72)),
+            );
+            fb.draw_text_aa(
+                (sx + 20) as f32,
+                cy + 4.0,
+                r.status,
+                6.8,
+                1.0,
+                badge_col,
+                0.96,
+            );
+            let zname: String = r.zone.chars().take(24).collect();
+            fb.draw_text_aa(
+                (sx + 96) as f32,
+                cy + 3.0,
+                &zname,
+                8.0,
+                1.02,
+                tokens::TEXT_PRIMARY,
+                0.92,
+            );
+            let detail = r.median_rssi_dbm.map_or_else(
+                || "0 spots (not estimated)".to_owned(),
+                |m| format!("med {m:.0} dBm · {} spot(s)", r.sample_count),
+            );
+            fb.draw_text_aa(
+                (sx + 96) as f32,
+                cy + 16.0,
+                &detail,
+                7.2,
+                1.0,
+                tokens::TEXT_MUTED,
+                0.86,
+            );
+            cy += 38.0;
+        }
+    }
+
+    fb.fill_rect(0, height as i32 - 28, width as i32, 28, tokens::BAR_BG);
+    fb.hline(0, width as i32 - 1, height as i32 - 28, border);
+    fb.draw_text_aa(
+        14.0,
+        height as f32 - 18.0,
+        "MEASURED SPOTS ONLY (<= 1.25 M RADIUS) · UNMEASURED ROOMS NEVER GUESSED · BEACONS ONLY",
+        7.8,
+        1.02,
+        tokens::TEXT_MUTED,
+        0.9,
+    );
+    Ok(fb.to_png_bytes())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -456,6 +1031,42 @@ mod tests {
         assert_ne!(report.best_5_channel, 36);
         assert!(format_home_wifi_report(&report).contains("channel 11"));
         let png = render_home_wifi_png(&report, 800, 500, PaletteKind::RadioLight).unwrap();
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn parses_wifi_survey_honors_unmeasured_rooms_and_renders_map() {
+        let csv = "# home survey\nx_m,y_m,rssi_dbm,label\n-2.5,-1.5,-50,Router\n-2.1,1.6,-80,Bed\n";
+        let pts = parse_wifi_survey_csv(csv).unwrap();
+        assert_eq!(pts.len(), 2);
+        let fp = crate::home_map::HomePreset::RanchHome.floorplan();
+        let health = analyze_room_wifi_health(&fp, &pts);
+        assert!(
+            health
+                .iter()
+                .any(|h| h.zone == "Living Room" && h.status == "STRONG")
+        );
+        assert!(
+            health
+                .iter()
+                .any(|h| h.zone == "Bedroom" && h.status == "WEAK")
+        );
+        assert!(
+            health
+                .iter()
+                .any(|h| h.zone == "Dining" && h.status == "UNMEASURED")
+        );
+        assert!(room_wifi_health_json(&health).contains("UNMEASURED"));
+        let png = render_home_wifi_map_png(
+            &fp,
+            &synthetic_home_wifi_survey(&fp),
+            &analyze_room_wifi_health(&fp, &synthetic_home_wifi_survey(&fp)),
+            1280,
+            720,
+            PaletteKind::RadioLight,
+            crate::provenance::SourceKind::Synthetic,
+        )
+        .unwrap();
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

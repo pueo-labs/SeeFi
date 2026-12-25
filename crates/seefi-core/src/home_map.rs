@@ -1318,6 +1318,124 @@ pub fn activity_events_to_json(timeline: &ActivityTimeline) -> String {
     s
 }
 
+/// Per-zone activity summary computed from an extracted [`ActivityTimeline`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneActivitySummary {
+    /// Zone name.
+    pub zone: String,
+    /// `true` when this zone sits outside the sensor ring (blind spot).
+    pub outside_ring: bool,
+    /// Count of entries and crossings into this zone.
+    pub visits: usize,
+    /// Summed linger duration in seconds.
+    pub total_dwell_s: f32,
+    /// Maximum attenuation depth observed in this zone (dB).
+    pub peak_db: f32,
+}
+
+/// Aggregate per-zone visit counts, dwell durations, and peak attenuation depths.
+#[must_use]
+pub fn summarize_zone_activity(
+    fp: &HomeFloorplan,
+    timeline: &ActivityTimeline,
+) -> Vec<ZoneActivitySummary> {
+    let mut rows: Vec<ZoneActivitySummary> = fp
+        .zones
+        .iter()
+        .map(|z| ZoneActivitySummary {
+            zone: z.name.clone(),
+            outside_ring: z.outside_ring,
+            visits: 0,
+            total_dwell_s: 0.0,
+            peak_db: 0.0,
+        })
+        .collect();
+    let touch =
+        |rows: &mut Vec<ZoneActivitySummary>, name: &str, visits: usize, dwell: f32, db: f32| {
+            if let Some(r) = rows.iter_mut().find(|r| r.zone == name) {
+                r.visits += visits;
+                r.total_dwell_s += dwell;
+                if db > r.peak_db {
+                    r.peak_db = db;
+                }
+            }
+        };
+    for ev in &timeline.events {
+        match ev {
+            ActivityEvent::ZoneEntered { zone, peak_db, .. } => {
+                touch(&mut rows, zone, 1, 0.0, *peak_db);
+            }
+            ActivityEvent::ZoneCrossed {
+                to_zone, peak_db, ..
+            } => {
+                touch(&mut rows, to_zone, 1, 0.0, *peak_db);
+            }
+            ActivityEvent::ZoneLingered {
+                zone,
+                duration_s,
+                peak_db,
+                ..
+            } => {
+                touch(&mut rows, zone, 0, *duration_s, *peak_db);
+            }
+            ActivityEvent::CoverageDegraded { .. } => {}
+        }
+    }
+    for tr in &timeline.tracks {
+        for pt in &tr.points {
+            let z = fp.zone_name_at(pt.x_m, pt.y_m);
+            touch(&mut rows, &z, 0, 0.0, pt.peak_db);
+        }
+    }
+    rows
+}
+
+/// Format a plain-English room-by-room activity summary table.
+#[must_use]
+pub fn format_zone_summary(summary: &[ZoneActivitySummary]) -> String {
+    let mut out = String::from("ROOM ACTIVITY SUMMARY\n");
+    for r in summary {
+        if r.outside_ring {
+            let _ = writeln!(out, "  {:<22} outside sensor ring (blind)", r.zone);
+        } else if r.visits == 0 {
+            let _ = writeln!(
+                out,
+                "  {:<22} no motion detected (does not prove empty)",
+                r.zone
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  {:<22} {:>2} visit(s), {:>4.1} s linger, peak {:.1} dB",
+                r.zone, r.visits, r.total_dwell_s, r.peak_db
+            );
+        }
+    }
+    out
+}
+
+/// Serialize a [`ZoneActivitySummary`] list to JSON.
+#[must_use]
+pub fn zone_summary_to_json(summary: &[ZoneActivitySummary]) -> String {
+    let mut s = String::from("[");
+    for (i, r) in summary.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(
+            s,
+            "{{\"zone\":\"{}\",\"outside_ring\":{},\"visits\":{},\"dwell_s\":{:.1},\"peak_db\":{:.1}}}",
+            json_escape(&r.zone),
+            r.outside_ring,
+            r.visits,
+            r.total_dwell_s,
+            r.peak_db
+        );
+    }
+    s.push(']');
+    s
+}
+
 /// Pixel-to-meter bounds of the equal-aspect floorplan plot inside `(width, height)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HomeMapBounds {
@@ -1543,7 +1661,57 @@ pub fn render_home_summary_png(
         );
         fb.hline(sx + 12, sx + sw - 12, 82, Rgb8::new(0x25, 0x31, 0x42));
 
-        let mut cy = 94.0_f32;
+        let mut cy = 92.0_f32;
+        let mut active_rooms: Vec<ZoneActivitySummary> = summarize_zone_activity(fp, timeline)
+            .into_iter()
+            .filter(|r| !r.outside_ring && r.visits > 0)
+            .collect();
+        active_rooms.sort_by(|a, b| {
+            b.visits
+                .cmp(&a.visits)
+                .then(b.total_dwell_s.total_cmp(&a.total_dwell_s))
+        });
+        if !active_rooms.is_empty() {
+            fb.draw_text_aa(
+                (sx + 14) as f32,
+                cy,
+                "ROOMS",
+                7.2,
+                1.04,
+                tokens::TEXT_MUTED,
+                0.88,
+            );
+            cy += 11.0;
+            let mut px = (sx + 14) as f32;
+            for r in active_rooms.into_iter().take(3) {
+                let short: String = r.zone.chars().take(12).collect();
+                let label = format!("{short} {}x", r.visits);
+                let pw = (label.len() as i32 * 5 + 12).min(108);
+                if px as i32 + pw > sx + sw - 10 {
+                    break;
+                }
+                fb.fill_rounded_rect_aa(
+                    px as i32,
+                    cy as i32 - 2,
+                    pw,
+                    16,
+                    3.0,
+                    Rgb8::new(0x18, 0x24, 0x32),
+                    0.95,
+                    Some((cyan, 0.55)),
+                );
+                fb.draw_text_aa(px + 6.0, cy + 2.0, &label, 7.0, 1.0, cyan, 0.96);
+                px += pw as f32 + 5.0;
+            }
+            cy += 21.0;
+            fb.hline(
+                sx + 12,
+                sx + sw - 12,
+                cy as i32 - 4,
+                Rgb8::new(0x25, 0x31, 0x42),
+            );
+            cy += 4.0;
+        }
         let max_y = height as f32 - 42.0;
         if timeline.events.is_empty() {
             fb.draw_text_aa(

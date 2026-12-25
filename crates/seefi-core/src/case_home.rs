@@ -352,54 +352,114 @@ fn polyline_length(waypoints: &[(f32, f32)]) -> f32 {
         .sum()
 }
 
-/// Simulate a custom walk-by path across ANY user floorplan using real Wilson–Patwari RTI physics.
-pub fn simulate_custom_walkby(
+/// One user-drawn walk-by path for the browser sandbox or CLI simulator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomWalkPath {
+    /// Ordered `(x_m, y_m)` room waypoints (at least 2).
+    pub waypoints: Vec<(f32, f32)>,
+    /// Walking speed in m/s (clamped to `0.4..=3.0`).
+    pub speed_mps: f32,
+    /// Delay after the 2 s quiet lead-in before this shadow starts moving (clamped to `0.0..=20.0`).
+    pub start_delay_s: f32,
+    /// `true` for a lighter, smaller attenuation profile; `false` for a heavier profile.
+    pub lighter_profile: bool,
+}
+
+/// Build a fun 2-shadow sample walk-by scaled cleanly inside any floorplan's dimensions.
+#[must_use]
+pub fn sample_dual_walkby_for_floorplan(fp: &HomeFloorplan) -> Vec<CustomWalkPath> {
+    let x = fp.room.width_m * 0.34;
+    let y = fp.room.depth_m * 0.34;
+    vec![
+        CustomWalkPath {
+            waypoints: vec![(-x, -y * 0.8), (0.0, 0.05), (x * 0.12, y * 0.9)],
+            speed_mps: 1.6,
+            start_delay_s: 0.0,
+            lighter_profile: true,
+        },
+        CustomWalkPath {
+            waypoints: vec![(x, -y * 0.8), (x * 0.15, 0.05), (x * 0.25, y * 0.72)],
+            speed_mps: 0.9,
+            start_delay_s: 3.5,
+            lighter_profile: false,
+        },
+    ]
+}
+
+fn validate_walk_paths(
     fp: &HomeFloorplan,
-    waypoints: &[(f32, f32)],
-    speed_mps: f32,
-    lighter_profile: bool,
-) -> Result<FrontWindowScenario, CoreError> {
-    if waypoints.len() < 2 {
-        return Err(CoreError::Format(
-            "click at least 2 waypoints to simulate a walk-by".to_owned(),
-        ));
+    paths: &[CustomWalkPath],
+) -> Result<(f32, usize, f32), CoreError> {
+    if paths.is_empty() || paths.len() > 4 {
+        return Err(CoreError::Format("provide 1 to 4 walk-by paths".to_owned()));
     }
     if fp.nodes.len() < 4 {
         return Err(CoreError::Format(
             "RTI simulation requires at least 4 nodes".to_owned(),
         ));
     }
-    let speed = speed_mps.clamp(0.4, 3.0);
-    let total_len = polyline_length(waypoints).max(0.25);
-    let walk_s = (total_len / speed).clamp(1.0, 40.0);
-    let total_s = walk_s + 4.0; // 2 s quiet lead-in + 2 s quiet tail
+    let mut max_end_s = 0.0_f32;
+    for p in paths {
+        if p.waypoints.len() < 2 {
+            return Err(CoreError::Format(
+                "each walk-by path needs at least 2 waypoints".to_owned(),
+            ));
+        }
+        let speed = p.speed_mps.clamp(0.4, 3.0);
+        let delay = p.start_delay_s.clamp(0.0, 20.0);
+        let walk_s = (polyline_length(&p.waypoints).max(0.25) / speed).clamp(1.0, 40.0);
+        max_end_s = max_end_s.max(delay + walk_s);
+    }
+    let total_s = 2.0 + max_end_s + 2.0;
     let step_s = (total_s / 80.0).max(0.5);
     let n_steps = ((total_s / step_s).ceil() as usize + 1).min(90);
+    Ok((step_s, n_steps, total_s))
+}
 
-    let solver = RtiSolver::build(fp.room, fp.nodes.clone(), 30, 24, 0.14, 0.85, 0.22)?;
-    let total_links = solver.links.len();
-    let (radius_m, atten) = if lighter_profile {
-        (0.27_f32, 11.4_f32)
-    } else {
-        (0.34_f32, 14.0_f32)
-    };
-    let mut frames = Vec::with_capacity(n_steps);
-    let mut offline_nodes = Vec::with_capacity(n_steps);
-    for i in 0..n_steps {
-        let t_s = (i as f32) * step_s;
-        let ms = (t_s * 1_000.0).round() as u64;
-        let targets = if t_s >= 2.0 && t_s <= 2.0 + walk_s {
-            let (x, y) = sample_polyline(waypoints, (t_s - 2.0) * speed);
-            vec![SyntheticScatterer {
+fn active_walk_scatterers(
+    fp: &HomeFloorplan,
+    paths: &[CustomWalkPath],
+    t_s: f32,
+) -> Vec<SyntheticScatterer> {
+    let mut targets = Vec::new();
+    for p in paths {
+        let speed = p.speed_mps.clamp(0.4, 3.0);
+        let delay = p.start_delay_s.clamp(0.0, 20.0);
+        let walk_s = (polyline_length(&p.waypoints).max(0.25) / speed).clamp(1.0, 40.0);
+        let start_s = 2.0 + delay;
+        if t_s >= start_s && t_s <= start_s + walk_s {
+            let (x, y) = sample_polyline(&p.waypoints, (t_s - start_s) * speed);
+            let (radius_m, atten) = if p.lighter_profile {
+                (0.27_f32, 11.4_f32)
+            } else {
+                (0.34_f32, 14.0_f32)
+            };
+            targets.push(SyntheticScatterer {
                 x_m: x,
                 y_m: y,
                 radius_m,
                 attenuation_db_per_m: atten,
                 behind_wall: y > fp.room.partition_y_m,
-            }]
-        } else {
-            Vec::new()
-        };
+            });
+        }
+    }
+    targets
+}
+
+/// Simulate 1–4 simultaneous walk-by paths across ANY user floorplan using real RTI physics.
+pub fn simulate_multi_walkby(
+    fp: &HomeFloorplan,
+    paths: &[CustomWalkPath],
+) -> Result<FrontWindowScenario, CoreError> {
+    let (step_s, n_steps, _) = validate_walk_paths(fp, paths)?;
+    let solver = RtiSolver::build(fp.room, fp.nodes.clone(), 30, 24, 0.14, 0.85, 0.22)?;
+    let total_links = solver.links.len();
+    let mut frames = Vec::with_capacity(n_steps);
+    let mut offline_nodes = Vec::with_capacity(n_steps);
+    for i in 0..n_steps {
+        let t_s = (i as f32) * step_s;
+        let ms = (t_s * 1_000.0).round() as u64;
+        let targets = active_walk_scatterers(fp, paths, t_s);
         let deltas = solver.simulate_link_deltas(&targets, 0.14, 0x51A1_0000 + ms);
         let mut recon = solver.reconstruct(SourceKind::Synthetic, &deltas)?;
         recon.log_ts_ms = Some(ms);
@@ -416,25 +476,12 @@ pub fn simulate_custom_walkby(
     })
 }
 
-/// Export a custom walk-by path as a replayable RTI mesh CSV (`ts_ms,tx_id,rx_id,rssi_dbm`).
-pub fn export_custom_walkby_csv(
+/// Export 1–4 simultaneous walk-by paths as a replayable RTI mesh CSV (`ts_ms,tx_id,rx_id,rssi_dbm`).
+pub fn export_multi_walkby_csv(
     fp: &HomeFloorplan,
-    waypoints: &[(f32, f32)],
-    speed_mps: f32,
-    lighter_profile: bool,
+    paths: &[CustomWalkPath],
 ) -> Result<String, CoreError> {
-    if waypoints.len() < 2 {
-        return Err(CoreError::Format(
-            "click at least 2 waypoints to export a walk-by CSV".to_owned(),
-        ));
-    }
-    let speed = speed_mps.clamp(0.4, 3.0);
-    let total_len = polyline_length(waypoints).max(0.25);
-    let walk_s = (total_len / speed).clamp(1.0, 40.0);
-    let total_s = walk_s + 4.0;
-    let step_s = (total_s / 80.0).max(0.5);
-    let n_steps = ((total_s / step_s).ceil() as usize + 1).min(90);
-
+    let (step_s, n_steps, _) = validate_walk_paths(fp, paths)?;
     let solver = RtiSolver::build(fp.room, fp.nodes.clone(), 30, 24, 0.14, 0.85, 0.22)?;
     let base_rssi: Vec<f32> = solver
         .links
@@ -448,11 +495,6 @@ pub fn export_custom_walkby_csv(
             }
         })
         .collect();
-    let (radius_m, atten) = if lighter_profile {
-        (0.27_f32, 11.4_f32)
-    } else {
-        (0.34_f32, 14.0_f32)
-    };
     let mut out =
         String::from("# SeeFi synthetic custom walk-by RTI mesh\nts_ms,tx_id,rx_id,rssi_dbm\n");
     for epoch in 0..5u64 {
@@ -467,18 +509,7 @@ pub fn export_custom_walkby_csv(
     for i in 0..n_steps {
         let t_s = (i as f32) * step_s;
         let ms = 2_000 + (t_s * 1_000.0).round() as u64;
-        let targets = if t_s >= 2.0 && t_s <= 2.0 + walk_s {
-            let (x, y) = sample_polyline(waypoints, (t_s - 2.0) * speed);
-            vec![SyntheticScatterer {
-                x_m: x,
-                y_m: y,
-                radius_m,
-                attenuation_db_per_m: atten,
-                behind_wall: y > fp.room.partition_y_m,
-            }]
-        } else {
-            Vec::new()
-        };
+        let targets = active_walk_scatterers(fp, paths, t_s);
         let deltas = solver.simulate_link_deltas(&targets, 0.14, 0x51A1_0000 + ms);
         for (li, link) in solver.links.iter().enumerate() {
             let a = solver.nodes[link.a].id;
@@ -487,6 +518,42 @@ pub fn export_custom_walkby_csv(
         }
     }
     Ok(out)
+}
+
+/// Simulate a custom walk-by path across ANY user floorplan using real Wilson–Patwari RTI physics.
+pub fn simulate_custom_walkby(
+    fp: &HomeFloorplan,
+    waypoints: &[(f32, f32)],
+    speed_mps: f32,
+    lighter_profile: bool,
+) -> Result<FrontWindowScenario, CoreError> {
+    simulate_multi_walkby(
+        fp,
+        &[CustomWalkPath {
+            waypoints: waypoints.to_vec(),
+            speed_mps,
+            start_delay_s: 0.0,
+            lighter_profile,
+        }],
+    )
+}
+
+/// Export a custom walk-by path as a replayable RTI mesh CSV (`ts_ms,tx_id,rx_id,rssi_dbm`).
+pub fn export_custom_walkby_csv(
+    fp: &HomeFloorplan,
+    waypoints: &[(f32, f32)],
+    speed_mps: f32,
+    lighter_profile: bool,
+) -> Result<String, CoreError> {
+    export_multi_walkby_csv(
+        fp,
+        &[CustomWalkPath {
+            waypoints: waypoints.to_vec(),
+            speed_mps,
+            start_delay_s: 0.0,
+            lighter_profile,
+        }],
+    )
 }
 
 /// Export Case 002 as a replayable RTI mesh CSV (`ts_ms,tx_id,rx_id,rssi_dbm`).
@@ -801,5 +868,12 @@ mod tests {
             export_custom_walkby_csv(&fp, &[(-2.5, -1.5), (0.0, 0.2), (1.0, 2.0)], 1.4, true)
                 .unwrap();
         assert!(custom_csv.contains("ts_ms,tx_id,rx_id,rssi_dbm"));
+
+        let dual = sample_dual_walkby_for_floorplan(&fp);
+        let multi = simulate_multi_walkby(&fp, &dual).unwrap();
+        assert!(multi.frames.len() >= 10);
+        assert!(!multi.activity.events.is_empty());
+        let multi_csv = export_multi_walkby_csv(&fp, &dual).unwrap();
+        assert!(multi_csv.lines().count() > 500);
     }
 }

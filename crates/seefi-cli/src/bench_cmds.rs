@@ -33,8 +33,8 @@ use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_bench::{measure_cw, measure_disconnect, measure_linearity};
 use seefi_core::home_map::{
     HomeMapRenderConfig, HomePreset, activity_events_to_json, extract_activity_timeline,
-    format_activity_log, home_floorplan_to_json, parse_home_floorplan_json, render_home_map,
-    render_home_summary_png,
+    format_activity_log, format_zone_summary, home_floorplan_to_json, parse_home_floorplan_json,
+    render_home_map, render_home_summary_png, summarize_zone_activity,
 };
 use seefi_core::home_test::{
     HomeTestSeal, create_seal, parse_and_validate_receipt, score_sealed_frames,
@@ -42,7 +42,10 @@ use seefi_core::home_test::{
 use seefi_core::kraken_doa::{
     KrakenBearing, format_kraken_row, parse_kraken_row, triangulate_kraken,
 };
-use seefi_core::layout::{FOUND_M, LayoutPlan, plan_layout, suggest_node};
+use seefi_core::layout::{
+    FOUND_M, LayoutPlan, auto_ring_nodes, plan_layout, plan_layout_with_draws, suggest_node,
+    suggest_node_sequential,
+};
 use seefi_core::live_csi::{CsiStreamLimits, LiveCsiStreamSummary, stream_esp_csi};
 use seefi_core::localize::{LocalizationAnchor, solve_ftm_3d};
 use seefi_core::motion::{DETECTOR_ID, MotionMonitor};
@@ -64,8 +67,9 @@ use seefi_core::rti_ingest::{
 use seefi_core::rti_soak::{SoakAuditor, SoakConfig, SoakReport};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::wifi_advice::{
-    analyze_home_wifi, format_home_wifi_report, home_wifi_report_json, render_home_wifi_png,
-    synthetic_home_wifi_scan,
+    analyze_home_wifi, analyze_room_wifi_health, format_home_wifi_report, format_room_wifi_health,
+    home_wifi_report_json, parse_wifi_survey_csv, render_home_wifi_map_png, render_home_wifi_png,
+    room_wifi_health_json, synthetic_home_wifi_scan, synthetic_home_wifi_survey,
 };
 use seefi_core::wifi_scan::scan_live_os_wifi;
 
@@ -387,7 +391,61 @@ pub fn cmd_home_test(args: &[String]) -> CmdResult {
             );
             Ok(())
         }
-        _ => Err("usage: seefi home-test <seal|score> (see `seefi --help` for flags)".to_owned()),
+        Some("verify-seal") => {
+            let sub = &args[1..];
+            let seal_path = positionals(sub)
+                .first()
+                .map(PathBuf::from)
+                .ok_or_else(|| "missing <SEAL.json> path".to_owned())?;
+            let rec_path = PathBuf::from(required(sub, "--recording")?);
+            let lbl_path = PathBuf::from(required(sub, "--labels")?);
+            let seal_text = read_text(&seal_path)?;
+            let seal = HomeTestSeal::from_json(&seal_text).map_err(text)?;
+            let rec_bytes = fs::read(&rec_path)
+                .map_err(|e| format!("failed to read {}: {e}", rec_path.display()))?;
+            let lbl_bytes = fs::read(&lbl_path)
+                .map_err(|e| format!("failed to read {}: {e}", lbl_path.display()))?;
+            let rec_sha = sha256_hex(&rec_bytes);
+            let lbl_sha = sha256_hex(&lbl_bytes);
+            if rec_sha != seal.recording_sha256 {
+                return Err(format!(
+                    "recording SHA-256 mismatch (expected {}, got {rec_sha})",
+                    seal.recording_sha256
+                ));
+            }
+            if lbl_sha != seal.labels_sha256 {
+                return Err(format!(
+                    "labels SHA-256 mismatch (expected {}, got {lbl_sha})",
+                    seal.labels_sha256
+                ));
+            }
+            println!(
+                "PASS: seal integrity verified (chip={}, band={}, detector={})",
+                seal.chip, seal.band, seal.detector_id
+            );
+            Ok(())
+        }
+        Some("check-receipt") => {
+            let sub = &args[1..];
+            let rec_path = positionals(sub)
+                .first()
+                .map(PathBuf::from)
+                .ok_or_else(|| "missing <RECEIPT.json> path".to_owned())?;
+            let rec_text = read_text(&rec_path)?;
+            let receipt = parse_and_validate_receipt(&rec_text).map_err(text)?;
+            println!(
+                "PASS: privacy-safe receipt verified (detector={}, motion_share={:.2}, empty_share={:.2}, seal_sha256={})",
+                receipt.detector_id,
+                receipt.motion_alarm_share,
+                receipt.empty_alarm_share,
+                receipt.seal_sha256
+            );
+            Ok(())
+        }
+        _ => Err(
+            "usage: seefi home-test <seal|score|verify-seal|check-receipt> (see `seefi --help`)"
+                .to_owned(),
+        ),
     }
 }
 
@@ -1539,17 +1597,70 @@ pub fn cmd_case(args: &[String]) -> CmdResult {
     Ok(())
 }
 
-/// `home-wifi [--synthetic] [--json] [--out <PNG>]`
+/// `home-wifi [--synthetic] [--watch] [--interval-s <N>] [--iterations <N>] [--json] [--out <PNG>]`
 pub fn cmd_home_wifi(args: &[String]) -> CmdResult {
     let use_synth = args.iter().any(|a| a == "--synthetic");
     let as_json = args.iter().any(|a| a == "--json");
-    let obs = if use_synth {
-        synthetic_home_wifi_scan()
-    } else {
-        let salt = unix_now()?.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        scan_live_os_wifi(salt, false).map_err(text)?.1
+    let watch = args.iter().any(|a| a == "--watch");
+    let interval_s: u64 = parse_flag_value(args, "--interval-s")
+        .unwrap_or("3")
+        .parse()
+        .map_err(|_| "invalid --interval-s value".to_owned())?;
+    let max_iters: Option<usize> = parse_flag_value(args, "--iterations")
+        .map(|s| s.parse::<usize>())
+        .transpose()
+        .map_err(|_| "invalid --iterations value".to_owned())?;
+    let salt = unix_now()?.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+    let sample_once = || -> Result<seefi_core::wifi_advice::HomeWifiReport, String> {
+        let obs = if use_synth {
+            synthetic_home_wifi_scan()
+        } else {
+            scan_live_os_wifi(salt, false).map_err(text)?.1
+        };
+        Ok(analyze_home_wifi(&obs))
     };
-    let report = analyze_home_wifi(&obs);
+
+    if watch {
+        let mut iter = 0usize;
+        loop {
+            iter += 1;
+            let report = sample_once()?;
+            if as_json {
+                print!("{}", home_wifi_report_json(&report));
+            } else {
+                println!("--- scan #{iter} (interval={interval_s}s) ---");
+                print!("{}", format_home_wifi_report(&report));
+                let max_24 = report
+                    .band_24
+                    .iter()
+                    .map(|c| c.load_score)
+                    .fold(1.0_f32, f32::max);
+                println!("  2.4 GHz load:");
+                for ch in [1u16, 6, 11] {
+                    let score = report
+                        .band_24
+                        .iter()
+                        .find(|c| c.channel == ch)
+                        .map_or(0.0, |c| c.load_score);
+                    let bars = ((score / max_24) * 20.0).round() as usize;
+                    let pick = if ch == report.best_24_channel {
+                        " <- pick"
+                    } else {
+                        ""
+                    };
+                    println!("    ch {:>2}: [{:<20}]{pick}", ch, "#".repeat(bars));
+                }
+            }
+            if max_iters.is_some_and(|m| iter >= m) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(interval_s.max(1)));
+        }
+        return Ok(());
+    }
+
+    let report = sample_once()?;
     if as_json {
         print!("{}", home_wifi_report_json(&report));
     } else {
@@ -1569,6 +1680,56 @@ pub fn cmd_home_wifi(args: &[String]) -> CmdResult {
             "wrote {out} ({} bytes, source={})",
             png.len(),
             if use_synth { "SYNTHETIC" } else { "LIVE" }
+        );
+    }
+    Ok(())
+}
+
+/// `wifi-map [<SURVEY_CSV> | --demo] [--room <JSON>] [--out <PNG>] [--json]`
+pub fn cmd_wifi_map(args: &[String]) -> CmdResult {
+    let use_demo = args.iter().any(|a| a == "--demo");
+    let as_json = args.iter().any(|a| a == "--json");
+    let fp = match parse_flag_value(args, "--room") {
+        Some(path) => parse_home_floorplan_json(&read_text(Path::new(path))?).map_err(text)?,
+        None => HomePreset::RanchHome.floorplan(),
+    };
+    let (pts, source) = if use_demo {
+        (synthetic_home_wifi_survey(&fp), SourceKind::Synthetic)
+    } else {
+        let pos = positionals(args);
+        let csv_path = pos
+            .first()
+            .ok_or_else(|| "pass a <SURVEY_CSV> path or --demo".to_owned())?;
+        let csv = read_text(Path::new(csv_path))?;
+        (
+            parse_wifi_survey_csv(&csv).map_err(text)?,
+            SourceKind::Replay,
+        )
+    };
+    let health = analyze_room_wifi_health(&fp, &pts);
+    if as_json {
+        println!("{}", room_wifi_health_json(&health));
+    } else {
+        print!("{}", format_room_wifi_health(&health));
+    }
+    if let Some(out) = parse_flag_value(args, "--out") {
+        let png = render_home_wifi_map_png(
+            &fp,
+            &pts,
+            &health,
+            1280,
+            720,
+            seefi_core::palette::PaletteKind::RadioLight,
+            source,
+        )
+        .map_err(text)?;
+        create_parent(Path::new(out))?;
+        fs::write(out, &png).map_err(|e| format!("failed to write {out}: {e}"))?;
+        println!(
+            "wrote {out} ({} bytes, {} spot(s), source={})",
+            png.len(),
+            pts.len(),
+            source.badge()
         );
     }
     Ok(())
@@ -1641,6 +1802,11 @@ pub fn cmd_room_replay(args: &[String]) -> CmdResult {
     if args.iter().any(|a| a == "--json") {
         println!("{}", activity_events_to_json(&activity));
     } else {
+        print!(
+            "{}",
+            format_zone_summary(&summarize_zone_activity(&fp, &activity))
+        );
+        println!();
         print!("{}", format_activity_log(&activity));
     }
     if let Some(out) = parse_flag_value(args, "--out") {
@@ -1856,12 +2022,50 @@ pub fn run_verify_home() -> CmdResult {
     if npz_frames.len() != 2 {
         return Err("NPZ CSI round-trip failed".to_owned());
     }
+    let survey = synthetic_home_wifi_survey(&case.scenario.floorplan);
+    let room_health = analyze_room_wifi_health(&case.scenario.floorplan, &survey);
+    let wifi_map = render_home_wifi_map_png(
+        &case.scenario.floorplan,
+        &survey,
+        &room_health,
+        1200,
+        720,
+        seefi_core::palette::PaletteKind::RadioLight,
+        SourceKind::Synthetic,
+    )
+    .map_err(text)?;
+    if wifi_map.len() < 8 || &wifi_map[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("wifi-map PNG failed header check".to_owned());
+    }
+    let ring = auto_ring_nodes(
+        RtiRoomGeometry {
+            width_m: 4.0,
+            depth_m: 3.0,
+            partition_y_m: 1.5,
+            ..RtiRoomGeometry::default()
+        },
+        8,
+    );
+    let small_plan = plan_layout_with_draws(
+        RtiRoomGeometry {
+            width_m: 4.0,
+            depth_m: 3.0,
+            partition_y_m: 1.5,
+            ..RtiRoomGeometry::default()
+        },
+        &ring[..4],
+        0.5,
+        4,
+    )
+    .map_err(text)?;
+    let (_, _) = suggest_node_sequential(&small_plan, 0.5, 4, 1.0).map_err(text)?;
     println!(
-        "PASS: Home Floorplan Studio verified (case002_frames={}, events={}, summary_bytes={}, apng_bytes={}, wifi_24_pick=ch{}, espectre_v8=OK, home_test_receipt=OK, npz_csi=OK)",
+        "PASS: Home Floorplan Studio verified (case002_frames={}, events={}, summary_bytes={}, apng_bytes={}, wifi_map_bytes={}, wifi_24_pick=ch{}, espectre_v8=OK, home_test_receipt=OK, npz_csi=OK, auto_ring=OK)",
         case.scenario.frames.len(),
         case.scenario.activity.events.len(),
         summary.len(),
         apng_sample.len(),
+        wifi_map.len(),
         wifi.best_24_channel
     );
     Ok(())

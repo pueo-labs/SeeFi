@@ -164,11 +164,20 @@ fn print_help() {
     println!("  home-test seal --recording <F> --labels <CSV> --out <SEAL> --consent-all-present");
     println!("  home-test score <SEAL> --recording <F> --labels <CSV> --out <RECEIPT>");
     println!(
+        "  home-test verify-seal <SEAL> --recording <F> --labels <CSV> | check-receipt <RECEIPT>"
+    );
+    println!(
         "  verify-csi-stream                       Verify streaming ESP-CSI ingestion & MAC scrubbing"
     );
-    println!("  home-wifi [--synthetic] [--json] [--out <PNG>]");
+    println!(
+        "  home-wifi [--synthetic] [--watch] [--interval-s <N>] [--iterations <N>] [--json] [--out <PNG>]"
+    );
     println!(
         "                                          Plain-English Wi-Fi channel check (beacons only)"
+    );
+    println!("  wifi-map [<SURVEY_CSV> | --demo] [--room <JSON>] [--out <PNG>] [--json]");
+    println!(
+        "                                          Room-by-room Wi-Fi dead-zone floorplan mapper"
     );
     println!(
         "  room-demo [--preset ranch-home|apartment|lab-room] --mesh-out <CSV> --room-out <JSON>"
@@ -2304,6 +2313,7 @@ fn main() -> ExitCode {
         Some("watch-motion") => exit_with("error", bench_cmds::cmd_watch_motion(&args[1..])),
         Some("home-test") => exit_with("error", bench_cmds::cmd_home_test(&args[1..])),
         Some("home-wifi") => exit_with("error", bench_cmds::cmd_home_wifi(&args[1..])),
+        Some("wifi-map") => exit_with("error", bench_cmds::cmd_wifi_map(&args[1..])),
         Some("room-demo") => exit_with("error", bench_cmds::cmd_room_demo(&args[1..])),
         Some("room-replay") => exit_with("error", bench_cmds::cmd_room_replay(&args[1..])),
         Some("verify-home") => exit_with("FAIL", bench_cmds::run_verify_home()),
