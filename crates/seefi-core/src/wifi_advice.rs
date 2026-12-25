@@ -793,32 +793,46 @@ pub fn render_home_wifi_map_png(
             }
         }
         fb.stroke_rect(x0, y0, rw, rh, Rgb8::new(0x2F, 0x3C, 0x4E));
-        let (cx, cy) = z.center();
-        let (lx, ly) = b.to_px(cx, cy);
-        let est_w = z.name.len() as f32 * 5.0;
-        fb.draw_text_aa(
-            (lx - est_w * 0.5).max(b.x as f32 + 4.0),
-            (ly - 6.0).clamp(b.y as f32 + 6.0, (b.y + b.h - 24) as f32),
-            &z.name,
-            8.2,
-            1.02,
-            tokens::TEXT_PRIMARY,
-            0.82,
-        );
-        let unmeasured = !z.outside_ring
-            && health
+        if z.outside_ring {
+            let (cx, cy) = z.center();
+            let (lx, ly) = b.to_px(cx, cy);
+            let est_w = z.name.len() as f32 * 5.0;
+            fb.draw_text_aa(
+                (lx - est_w * 0.5).max(b.x as f32 + 4.0),
+                (ly - 4.0).clamp(b.y as f32 + 6.0, (b.y + b.h - 18) as f32),
+                &z.name,
+                8.2,
+                1.02,
+                tokens::TEXT_PRIMARY,
+                0.86,
+            );
+        } else {
+            let label = z.name.to_uppercase();
+            fb.draw_text_aa(
+                (x0 + 8).max(b.x + 4) as f32,
+                (y0 + 8).max(b.y + 4) as f32,
+                &label,
+                7.6,
+                1.04,
+                Rgb8::new(0x9A, 0xA8, 0xBC),
+                0.9,
+            );
+            let unmeasured = health
                 .iter()
                 .any(|h| h.zone == z.name && h.sample_count == 0);
-        if unmeasured {
-            fb.draw_text_aa(
-                (lx - 28.0).max(b.x as f32 + 4.0),
-                (ly + 6.0).clamp(b.y as f32 + 16.0, (b.y + b.h - 16) as f32),
-                "UNMEASURED",
-                7.2,
-                1.0,
-                tokens::TEXT_MUTED,
-                0.85,
-            );
+            if unmeasured {
+                let (cx, cy) = z.center();
+                let (lx, ly) = b.to_px(cx, cy);
+                fb.draw_text_aa(
+                    (lx - 28.0).max(b.x as f32 + 4.0),
+                    (ly - 4.0).clamp(b.y as f32 + 16.0, (b.y + b.h - 16) as f32),
+                    "UNMEASURED",
+                    7.4,
+                    1.02,
+                    tokens::TEXT_MUTED,
+                    0.85,
+                );
+            }
         }
     }
 

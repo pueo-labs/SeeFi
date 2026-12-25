@@ -29,6 +29,12 @@ pub const MAX_NPZ_FRAMES: usize = 500_000;
 pub enum NpyDtype {
     /// Signed 8-bit integer (`|i1`, `<i1`, `i1`).
     I8,
+    /// Little-endian signed 16-bit integer (`<i2`, `=i2`).
+    I16,
+    /// Little-endian unsigned 32-bit integer (`<u4`, `=u4`).
+    U32,
+    /// Little-endian signed 32-bit integer (`<i4`, `=i4`).
+    I32,
     /// Little-endian IEEE 754 float32 (`<f4`).
     F32,
     /// Little-endian IEEE 754 float64 (`<f8`).
@@ -43,12 +49,15 @@ impl NpyDtype {
     fn from_descr(descr: &str) -> Result<Self, CoreError> {
         match descr {
             "|i1" | "<i1" | ">i1" | "i1" => Ok(Self::I8),
+            "<i2" | "=i2" => Ok(Self::I16),
+            "<u4" | "=u4" => Ok(Self::U32),
+            "<i4" | "=i4" => Ok(Self::I32),
             "<f4" | "=f4" => Ok(Self::F32),
             "<f8" | "=f8" => Ok(Self::F64),
             "<u8" | "=u8" => Ok(Self::U64),
             "<i8" | "=i8" => Ok(Self::I64),
             other => Err(CoreError::Format(format!(
-                "unsupported .npy dtype '{other}' (expected i1, <f4, <f8, <u8, or <i8)"
+                "unsupported .npy dtype '{other}' (expected i1, <i2, <u4, <i4, <f4, <f8, <u8, or <i8)"
             ))),
         }
     }
@@ -56,10 +65,25 @@ impl NpyDtype {
     const fn byte_width(self) -> usize {
         match self {
             Self::I8 => 1,
-            Self::F32 => 4,
+            Self::I16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
             Self::F64 | Self::U64 | Self::I64 => 8,
         }
     }
+}
+
+/// Standard IEEE 802.3 CRC-32 checksum used by ZIP archives.
+#[must_use]
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 /// Parsed `.npy` array header and raw C-order payload bytes.
@@ -133,6 +157,7 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
                 return Err(bad("bad central directory entry signature"));
             }
             let method = read_u16_le(bytes, cur + 10)?;
+            let expected_crc = read_u32_le(bytes, cur + 16)?;
             let comp_size = read_u32_le(bytes, cur + 20)? as usize;
             let uncomp_size = read_u32_le(bytes, cur + 24)? as usize;
             let name_len = usize::from(read_u16_le(bytes, cur + 28)?);
@@ -168,7 +193,7 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
             let payload = bytes
                 .get(data_start..data_end)
                 .ok_or_else(|| bad("truncated ZIP entry payload"))?;
-            let unpacked = unpack_entry(method, payload, uncomp_size)?;
+            let unpacked = unpack_entry(method, payload, uncomp_size, expected_crc, name)?;
             out.push((name.to_owned(), unpacked));
         }
     } else {
@@ -176,6 +201,7 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
         let mut cur = 0usize;
         while bytes.get(cur..cur + 4) == Some(b"PK\x03\x04") {
             let method = read_u16_le(bytes, cur + 8)?;
+            let expected_crc = read_u32_le(bytes, cur + 14)?;
             let comp_size = read_u32_le(bytes, cur + 18)? as usize;
             let uncomp_size = read_u32_le(bytes, cur + 22)? as usize;
             let name_len = usize::from(read_u16_le(bytes, cur + 26)?);
@@ -198,7 +224,7 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
                 let payload = bytes
                     .get(data_start..data_end)
                     .ok_or_else(|| bad("truncated local entry payload"))?;
-                let unpacked = unpack_entry(method, payload, uncomp_size)?;
+                let unpacked = unpack_entry(method, payload, uncomp_size, expected_crc, name)?;
                 out.push((name.to_owned(), unpacked));
             }
             cur = data_end;
@@ -207,26 +233,38 @@ fn read_zip_entries(bytes: &[u8], wanted: &[&str]) -> Result<Vec<(String, Vec<u8
     Ok(out)
 }
 
-fn unpack_entry(method: u16, payload: &[u8], declared_len: usize) -> Result<Vec<u8>, CoreError> {
+fn unpack_entry(
+    method: u16,
+    payload: &[u8],
+    declared_len: usize,
+    expected_crc: u32,
+    name: &str,
+) -> Result<Vec<u8>, CoreError> {
     let limit = MAX_NPZ_ENTRY_BYTES;
-    match method {
+    let unpacked = match method {
         0 => {
             if payload.len() > limit {
                 return Err(bad("stored entry exceeds 64 MiB limit"));
             }
-            Ok(payload.to_vec())
+            payload.to_vec()
         }
         8 => {
-            let unpacked = inflate(payload, limit)?;
-            if declared_len > 0 && unpacked.len() != declared_len {
+            let data = inflate(payload, limit)?;
+            if declared_len > 0 && data.len() != declared_len {
                 return Err(bad("decompressed length mismatch"));
             }
-            Ok(unpacked)
+            data
         }
-        other => Err(bad(format!(
-            "unsupported ZIP compression method {other} (expected 0=stored or 8=deflate)"
-        ))),
+        other => {
+            return Err(bad(format!(
+                "unsupported ZIP compression method {other} (expected 0=stored or 8=deflate)"
+            )));
+        }
+    };
+    if expected_crc != 0 && crc32(&unpacked) != expected_crc {
+        return Err(bad(format!("CRC-32 mismatch for entry '{name}'")));
     }
+    Ok(unpacked)
 }
 
 /// Parse a NumPy `.npy` v1.0 / v2.0 / v3.0 array buffer (C-order only).
@@ -333,7 +371,21 @@ fn read_timestamps_us(arr: &NpyArray<'_>, scale_to_us: f64) -> Result<Vec<u64>, 
                 out.push((v * scale_to_us).round().max(0.0) as u64);
             }
         }
-        NpyDtype::I8 => return Err(bad("timestamp array cannot have int8 dtype")),
+        NpyDtype::U32 => {
+            for chunk in arr.data.as_chunks::<4>().0.iter().take(n) {
+                let raw = u32::from_le_bytes(*chunk);
+                out.push(((f64::from(raw)) * scale_to_us).round().max(0.0) as u64);
+            }
+        }
+        NpyDtype::I32 => {
+            for chunk in arr.data.as_chunks::<4>().0.iter().take(n) {
+                let raw = i32::from_le_bytes(*chunk).max(0) as u64;
+                out.push(((raw as f64) * scale_to_us).round().max(0.0) as u64);
+            }
+        }
+        NpyDtype::I8 | NpyDtype::I16 => {
+            return Err(bad("timestamp array cannot have int8/int16 dtype"));
+        }
     }
     Ok(out)
 }
@@ -421,9 +473,17 @@ pub fn parse_npz_csi_bytes(bytes: &[u8], source: SourceKind) -> Result<Vec<CsiFr
                     sc.push((re, im));
                 }
             }
+            NpyDtype::I16 => {
+                let row = &csi.data[fi * cols * 2..(fi + 1) * cols * 2];
+                for chunk in row.as_chunks::<4>().0 {
+                    let im = i16::from_le_bytes([chunk[0], chunk[1]]);
+                    let re = i16::from_le_bytes([chunk[2], chunk[3]]);
+                    sc.push((f32::from(re), f32::from(im)));
+                }
+            }
             other => {
                 return Err(bad(format!(
-                    "csi_data.npy dtype {other:?} is not supported (expected int8 or float32)"
+                    "csi_data.npy dtype {other:?} is not supported (expected int8, int16, or float32)"
                 )));
             }
         }
@@ -504,7 +564,8 @@ fn build_zip_with_method(entries: &[(&str, &[u8])], method: u16) -> Vec<u8> {
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
         out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
-        out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused by reader)
+        let crc = crc32(data);
+        out.extend_from_slice(&crc.to_le_bytes()); // crc32
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -519,7 +580,7 @@ fn build_zip_with_method(entries: &[(&str, &[u8])], method: u16) -> Vec<u8> {
         cd.extend_from_slice(&0u16.to_le_bytes()); // flags
         cd.extend_from_slice(&method.to_le_bytes());
         cd.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
-        cd.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        cd.extend_from_slice(&crc.to_le_bytes()); // crc32
         cd.extend_from_slice(&len.to_le_bytes());
         cd.extend_from_slice(&len.to_le_bytes());
         cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -612,5 +673,71 @@ mod tests {
         let huge = (100u32 * 1024 * 1024).to_le_bytes();
         bomb[cd_pos + 24..cd_pos + 28].copy_from_slice(&huge);
         assert!(parse_npz_csi_bytes(&bomb, SourceKind::Replay).is_err());
+
+        // CRC-32 mismatch rejection
+        let csi = encode_npy_i8_2d(1, 2, &[3, 4]);
+        let mut bad_crc = build_stored_npz_for_test(&[("csi_data.npy", &csi)]);
+        let cd_pos2 = bad_crc.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bad_crc[cd_pos2 + 16] ^= 0xFF;
+        assert!(parse_npz_csi_bytes(&bad_crc, SourceKind::Replay).is_err());
+    }
+
+    #[test]
+    fn inflates_fixed_huffman_deflate_with_lz77_backref_and_checks_crc32() {
+        // Minimal bit writer for RFC 1951 fixed Huffman (LSB-first)
+        struct BitW {
+            bytes: Vec<u8>,
+            cur: u8,
+            nbits: u8,
+        }
+        impl BitW {
+            fn push_lsb(&mut self, val: u32, n: u8) {
+                for i in 0..n {
+                    self.cur |= (((val >> i) & 1) as u8) << self.nbits;
+                    self.nbits += 1;
+                    if self.nbits == 8 {
+                        self.bytes.push(self.cur);
+                        self.cur = 0;
+                        self.nbits = 0;
+                    }
+                }
+            }
+            fn push_msb(&mut self, val: u32, n: u8) {
+                for i in (0..n).rev() {
+                    self.push_lsb((val >> i) & 1, 1);
+                }
+            }
+            fn lit(&mut self, b: u8) {
+                if b <= 143 {
+                    self.push_msb(0x30 + u32::from(b), 8);
+                } else {
+                    self.push_msb(0x190 + u32::from(b - 144), 9);
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.nbits > 0 {
+                    self.bytes.push(self.cur);
+                }
+                self.bytes
+            }
+        }
+        // Encode a small repeated byte pattern "ABCABC" using fixed Huffman + LZ77 (len=3, dist=3).
+        let mut bw = BitW {
+            bytes: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        };
+        bw.push_lsb(1, 1); // BFINAL=1
+        bw.push_lsb(1, 2); // BTYPE=01 (fixed Huffman)
+        for &b in b"ABC" {
+            bw.lit(b);
+        }
+        bw.push_msb(1, 7); // sym 257 (length 3)
+        bw.push_msb(2, 5); // dist code 2 (distance 3)
+        bw.push_msb(0, 7); // sym 256 (end of block)
+        let comp = bw.finish();
+        let inflated = inflate(&comp, 64).unwrap();
+        assert_eq!(inflated, b"ABCABC");
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 }

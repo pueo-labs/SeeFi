@@ -38,12 +38,13 @@ The installer verifies each archive's SHA-256 checksum and, when `gh` is authent
 You already own the first sensor. It's in your laptop.
 
 ```sh
-seefi-ui --home-demo                     # animated Ranch Home Front Window 2D/3D demo ([V] flips 2D/3D)
+seefi-ui --home-demo                     # animated Ranch Home Front Window demo ([V] 2D/3D, [L] beams, [R] restart)
 seefi-ui --live-wifi                     # your Wi-Fi neighborhood ([B] band, [A] advisor HUD)
-seefi home-wifi --out wifi-check.png     # plain-English channel check (beacons only)
+seefi home-wifi --watch --out check.png  # live channel check & chart (beacons only)
+seefi wifi-map --demo --out wifi-map.png # room-by-room Wi-Fi dead-zone map (unmeasured rooms stay blank)
 seefi scan-wifi                          # the same, as text
 seefi room-demo --mesh-out demo.csv --room-out room.json   # export the Front Window demo
-seefi room-replay demo.csv --room room.json --out map.png --apng anim.png  # summary + sidebar + APNG
+seefi room-replay demo.csv --room room.json --out map.png --apng anim.png  # room summary + sidebar + APNG
 seefi-ui --live-rti demo.csv --room room.json              # paced replay ([V] 2D/3D + ticker, [X] speed)
 seefi watch-motion --espectre http://<sensor>:62587        # motion watch without reflashing
 seefi home-test seal --recording s.seefi-csi --labels l.csv --out s.seal.json --consent-all-present
@@ -108,4 +109,4 @@ These are replays of other people's recordings. No hardware has been qualified. 
 
 > **Provided "as is" for education, science and hobby radio** (MIT OR Apache-2.0). **Not for life safety, medical or vital-sign monitoring, intrusion or security alarms, emergency response, or covert or non-consensual surveillance.** Use live sensing only in spaces you own or where everyone has agreed, and follow local radio and privacy law. Never connect a transmitter directly to a receiver without enough attenuation (keep a HackRF input at or below `-5 dBm`). The full terms are in [legal and responsible use](docs/legal-and-responsible-use.md).
 
-**Status:** `v0.13.0`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.
+**Status:** `v0.14.0`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.

@@ -395,8 +395,19 @@ Every parser below is pure Rust (zero external crates), enforces byte/element ca
 | Nexmon `.pcap` / 3DO / Wallhack `.mat` | `mat_file.rs`, `field_csi.rs` | `seefi field-csi` | Tested on 3DO & Wallhack |
 | ESP32 `CSI_DATA` CSV | `csi_frame.rs`, `live_csi.rs` | `seefi watch-motion`, `seefi live-csi`, `seefi home-test` | Tested & ready |
 | ESPectre HTTP V8 stream | `espectre.rs` | `seefi watch-motion --espectre`, `seefi live-csi --espectre` | Loopback verified |
-| NumPy `.npz` / `.npy` (stored & deflate) | `npz_csi.rs` | `seefi watch-motion`, `seefi home-test score` | Foundation ready for `#23` (CSIBench unseen data untouched) |
+| NumPy `.npz` / `.npy` (stored & deflate, CRC-32) | `npz_csi.rs` | `seefi watch-motion`, `seefi home-test score` | Reader ready (`#23`); pending ESPectre data terms |
 | RTI mesh CSV / NDJSON | `rti_ingest.rs` | `seefi room-replay`, `seefi-ui --live-rti`, browser viewer | Tested on UWB/Utah/Antwerp & synthetic |
 | SigMF, HackRF Sweep CSV, RTL-Power CSV | `sigmf.rs`, `hackrf_sweep.rs`, `rtl_power.rs` | `seefi`, `seefi-ui`, browser viewer | Parity verified (`e1ded22363751f46`) |
+
+### Queued sealed tests (`#23`)
+
+No unseen file listed below has been opened or scored. The Brescia rule stays in force.
+
+| Dataset | Source / Size | Reader status | Blocking gate |
+|---|---|---|---|
+| Brescia / Monash Wi-Fi 6 | Zenodo `21335109` (`51.77 GB`) | reader needed: MAT 7.3 (HDF5) or pcap | Transfer time & HDF5/pcap reader |
+| ESPectre corpus | `francescopace/espectre` (`181 MB`, `120 .npz`) | reader exists (`npz_csi.rs`, CRC-32 + `i1`/`i2`/`f32`) | Author confirmation on data terms |
+| Ghostline | Zenodo `23337813` (`258 MB`, CC BY 4.0) | format unknown (`raw.bin` payload) | Author reply on payload layout |
+| Intel Wi-Fi CSI | Zenodo `20122379` (`165 MB`, CC BY 4.0) | format unknown (CSV columns / rate) | Column layout & sampling-rate check |
 
 See also: [CSI offline verification](csi-offline-verification.md) · [Hardware guide](hardware-mesh-guide.md) · [Roadmap](roadmap.md)

@@ -15,7 +15,7 @@
 
 New to waterfalls or floorplans? Press **Case 001: Movie night** (waterfalls) or **Case 002: Front window** (home floorplan replay, blind spots, and dropped nodes). Both recordings are synthetic, and the physics is real ([voice](voice.md#the-cast) · [home floorplan guide](home-floorplan.md)).
 
-It shows the waterfall, the 3D landscape, and the responsive 2-column **Home Map Studio** (local floorplan diagram upload, 2-click scale calibration, click-drag zone and wall drawing, sensor placement, coverage preview, RF beam overlay, **Busy Evening** two-walker demo, in-browser synthetic RTI walk-by simulator with CSV export, and clickable activity log), and works by mouse, touch or keyboard. Press `?` for the keys. The facts of the recording are also there as text, under **Description**.
+It shows the waterfall, the 3D landscape, and the responsive 2-column **Home Map Studio 2.0** (local floorplan diagram upload, 2-click scale calibration, click-drag zone and wall drawing, auto-ring 8/12 sensors, WASM-safe one-click best-spot suggestion, live meter/room hover HUD, coverage preview, RF beam overlay, **Busy Evening** two-walker demo, multi-path synthetic RTI walk-by simulator with 2-shadow sample and CSV/PNG export, room summary badges, and clickable activity log), and works by mouse, touch or keyboard. Press `?` for the keys. The facts of the recording are also there as text, under **Description**.
 
 ## Your recordings stay with you
 
