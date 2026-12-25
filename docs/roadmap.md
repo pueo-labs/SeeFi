@@ -1,6 +1,6 @@
 # Engineering Roadmap & Wave Schedule
 
-> **Current status (`v0.11.0`, Waves 0–40 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core`, `seefi-cli` and `seefi-web`. The solver, motion detectors and ranging have been tested on [published measurements](field-evidence.md): finding one person and measuring distance work, several people work partly, and motion detection is unproven. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
+> **Current status (`v0.12.0`, Waves 0–44 complete):** all software gates pass in CI on Linux, macOS and Windows, with `0` external crates in `seefi-core`, `seefi-cli` and `seefi-web`. The solver, motion detectors and ranging have been tested on [published measurements](field-evidence.md): finding one person and measuring distance work, several people work partly, and motion detection is unproven. A receive-only HackRF Pro r1.2 smoke test has been run. No calibrated bench has, so HQ-1 to HQ-4 below remain open.
 
 See [Legal, Regulatory, Safety & Responsible Use Notice](legal-and-responsible-use.md) before operating any live RF hardware.
 
@@ -157,6 +157,12 @@ Every wave below stays **100% pure Rust, `0` external crates in `seefi-core`/`se
 - **Releases.** Only the last release job can write to the repository, every action is pinned to a commit, and each file is signed with where it was built. From `v0.11.0`, `gh attestation verify <FILE> --repo pueo-labs/SeeFi` checks it; `v0.11.1` adds automatic `gh attestation verify` enforcement in `install.sh`/`install.ps1` (with honest SHA-256-only fallback when `gh` is absent or unauthenticated) and draft-before-publish immutable releases.
 - **Installer.** It stops if it cannot back up the installed version. Before, two failures together could delete it.
 - **Smaller fixes.** `rtl_power` scans survive the autumn clock change, and the browser viewer zooms around the pointer and shows errors during a case.
+
+### Waves 41–44 — Home Floorplan Studio, Case 002, ESPectre stream, home-test & bug fixes (`v0.12.0`, Done)
+- **Wave 41 (bug fixes & hygiene):** Daily Dependabot (`.github/dependabot.yml`, `#32`), installer MSRV `1.88` + CI drift guard in `repo-check` (`#30`), honest OS Wi-Fi scan list with `BinSample::Missing` unmeasured floor and real measured timestamps + gaps (`#26`, `#27`), `b7-motion-share` primary support in `csi-freeze`/`csi-qualify` (`#28`), and paced `seefi-ui --live-rti` replay with `log_ts_ms`, bounded channel, `Space` pause, `X` speed, and `REPLAY ENDED` (`#29`).
+- **Wave 42 (connectivity & renewable evidence):** Zero-dep ESPectre V8 HTTP CSI reader (`--espectre`, `#24`) with `device_id` scrubbing, sequence-gap tracking, and HTTP `409` handling; privacy-safe consenting `seefi home-test seal|score` (`#25`) with single-use marker and strict unknown-key receipt rejection.
+- **Wave 43 (Home Floorplan Studio & fun utilities):** Pure-Rust `home_map.rs` (presets, room/wall/zone JSON, activity-log tracker, transparent RGBA diagram overlay), **Case 002 ("Who ran to the front window at 2:14 PM?")** on real Wilson–Patwari RTI physics, `wifi_advice.rs` (`seefi home-wifi`), `seefi room-demo`, `seefi room-replay`, `seefi verify-home`, browser viewer **Home Map** mode (offline floorplan upload, sensor editor, coverage preview, clickable activity log with local notes), and desktop Mode 3 `[V]` 2D floorplan toggle.
+- **Wave 44 (`v0.12.0` release):** Added [home-floorplan.md](home-floorplan.md), updated README and responsible-use docs, verified all CI gates across Linux/macOS/Windows, and published `v0.12.0`.
 
 ---
 

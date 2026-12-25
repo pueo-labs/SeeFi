@@ -11,10 +11,11 @@
 | `hackrf_sweep` or `rtl_power` scan | the `.csv` file |
 | SigMF | `.sigmf-meta` and `.sigmf-data` together |
 | SeeFi | `.seefi-meta.json` and `.seefi-bin` together |
+| Home floorplan / RTI mesh | `room.json` and/or mesh `.csv` (`ts_ms,tx_id,rx_id,rssi_dbm`) |
 
-New to waterfalls? Press **Solve a case**. "Who killed movie night?" takes about two minutes and teaches you to read one. The recording is synthetic, and what each device does on the air is real ([sources](voice.md#the-cast)).
+New to waterfalls or floorplans? Press **Case 001: Movie night** (waterfalls) or **Case 002: Front window** (home floorplan replay, blind spots, and dropped nodes). Both recordings are synthetic, and the physics is real ([voice](voice.md#the-cast) · [home floorplan guide](home-floorplan.md)).
 
-It shows the waterfall and the 3D landscape, and works by mouse, touch or keyboard. Press `?` for the keys. The facts of the recording are also there as text, under **Description**.
+It shows the waterfall, the 3D landscape, and the interactive **Home Map** (local floorplan diagram upload, sensor placement, coverage preview, and clickable activity log), and works by mouse, touch or keyboard. Press `?` for the keys. The facts of the recording are also there as text, under **Description**.
 
 ## Your recordings stay with you
 

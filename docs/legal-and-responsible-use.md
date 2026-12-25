@@ -34,6 +34,9 @@ SeeFi is provided **"AS IS"**, without warranty of any kind, express or implied,
   - `seefi live-csi` / `import-esp-csi` strips raw MAC addresses at the very first parser boundary and retains only aggregate L2-normalized amplitude summaries.
   - `seefi scan-wifi` / `seefi-ui --live-wifi` irreversibly hashes raw BSSIDs with an ephemeral per-session nonce (`AP-XXXX`) and omits SSIDs by default unless explicitly opted in (`--show-ssids`).
   - SeeFi explicitly rejects Layer-0 RF transmitter fingerprinting for individual person or device re-identification ([16-cyclostationary-spectrum-sensing-and-rf-fingerprinting.md](foundations/16-cyclostationary-spectrum-sensing-and-rf-fingerprinting.md)).
+  - **Beamforming feedback rejected:** SeeFi does not capture or ingest other devices' Wi-Fi beamforming feedback frames (BFId, CCS 2025 showed they can identify individuals from gait).
+  - **Local ESPectre HTTP stream (`--espectre`):** ESPectre's raw CSI endpoint has no authentication token, so anyone on the same LAN can read it while enabled. Point SeeFi only at your own consented sensor on a trusted local network; `device_id` is dropped at the parser boundary, and ESPectre's own motion events pause until SeeFi exits.
+  - **Home tests (`seefi home-test`):** Score-only receipts contain aggregate durations, alarm shares, and Garwood bounds — never raw CSI, time series, wall-clock times, MAC addresses, or floorplans. Everyone present (including visitors) must consent before recording.
 - **Spillover awareness:** 2.4 GHz and 5 GHz radio waves penetrate drywall partitions into neighboring rooms and adjacent residences. Position test hardware, use minimum necessary transmit power, and honor physical separation so experimental setups do not monitor neighboring non-consenting spaces.
 
 ---

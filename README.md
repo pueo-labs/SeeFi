@@ -12,12 +12,12 @@ It has one character flaw: it won't say anything it can't back up. SeeFi will ne
 
 ## Solve a case
 
-Two minutes, nothing to install, and you'll know how to read a waterfall by the end.
+Two minutes, nothing to install, and you'll know how to read a waterfall — or a home floorplan — by the end.
 
 1. Download [`seefi-viewer.html`](https://github.com/pueo-labs/SeeFi/releases/latest/download/seefi-viewer.html).
-2. Open it in a browser and press **Solve a case**.
+2. Open it in a browser and press **Case 001: Movie night** or **Case 002: Front window**.
 
-The same page opens your own `rtl_power`, `hackrf_sweep`, SigMF and SeeFi recordings, on a computer or a phone. It works offline and blocks its own network access, so your recordings stay with you ([more](docs/browser-viewer.md)).
+In **Home Map** mode you can also upload your own floorplan diagram, place sensors, preview coverage, and step through a timestamped activity log. The same page opens your own `rtl_power`, `hackrf_sweep`, SigMF, RTI mesh CSV and SeeFi recordings, on a computer or a phone. It works offline and blocks its own network access, so your recordings stay with you ([browser viewer](docs/browser-viewer.md) · [home floorplan guide](docs/home-floorplan.md)).
 
 ## Install
 
@@ -38,12 +38,17 @@ The installer verifies each archive's SHA-256 checksum and, when `gh` is authent
 You already own the first sensor. It's in your laptop.
 
 ```sh
-seefi-ui --live-wifi                     # your Wi-Fi neighborhood, live ([B] switches 2.4/5/6 GHz)
+seefi-ui --live-wifi                     # your Wi-Fi neighborhood, scan list ([B] switches 2.4/5/6 GHz)
+seefi home-wifi --out wifi-check.png     # plain-English channel check (beacons only)
 seefi scan-wifi                          # the same, as text
+seefi room-demo --mesh-out demo.csv --room-out room.json   # export the Front Window demo
+seefi room-replay demo.csv --room room.json --out map.png  # zone activity timeline + trail PNG
+seefi-ui --live-rti demo.csv --room room.json              # paced replay ([V] 2D/3D, [X] speed)
+seefi watch-motion --espectre http://<sensor>:62587        # motion watch without reflashing
+seefi home-test seal --recording s.seefi-csi --labels l.csv --out s.seal.json --consent-all-present
 seefi-ui                                 # all seven views, with built-in synthetic signals
 seefi plan-layout                        # what a ring of sensors would see, before you buy one
 seefi walkaround-localize survey.csv --out map.png   # find an access point by walking around
-seefi-ui --live-rti <MESH_LOG.csv>       # people behind a wall, from an ESP32 mesh
 ```
 
 Network names are hidden and hardware addresses are scrambled by default. `seefi --help` lists the rest.
@@ -88,7 +93,7 @@ These are replays of other people's recordings. No hardware has been qualified. 
 
 ## Read more
 
-**Start here:** [How Wi-Fi sensing works](docs/how-wifi-sensing-works.md) · [Browser viewer](docs/browser-viewer.md) · [Opening recordings](docs/opening-recordings.md) · [Planning a sensor layout](docs/planning-a-layout.md) · [Hardware guide](docs/hardware-mesh-guide.md)
+**Start here:** [How Wi-Fi sensing works](docs/how-wifi-sensing-works.md) · [Home Floorplan Studio](docs/home-floorplan.md) · [Browser viewer](docs/browser-viewer.md) · [Opening recordings](docs/opening-recordings.md) · [Planning a sensor layout](docs/planning-a-layout.md) · [Hardware guide](docs/hardware-mesh-guide.md)
 
 **The proof:** [Field evidence](docs/field-evidence.md) · [3D and physics checks](docs/spatial-3d-verification.md) · [2D checks and speed](docs/visual-verification.md) · [Motion detector checks](docs/csi-offline-verification.md)
 
@@ -102,4 +107,4 @@ These are replays of other people's recordings. No hardware has been qualified. 
 
 > **Provided "as is" for education, science and hobby radio** (MIT OR Apache-2.0). **Not for life safety, medical or vital-sign monitoring, intrusion or security alarms, emergency response, or covert or non-consensual surveillance.** Use live sensing only in spaces you own or where everyone has agreed, and follow local radio and privacy law. Never connect a transmitter directly to a receiver without enough attenuation (keep a HackRF input at or below `-5 dBm`). The full terms are in [legal and responsible use](docs/legal-and-responsible-use.md).
 
-**Status:** `v0.11.0`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.
+**Status:** `v0.12.0`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.
