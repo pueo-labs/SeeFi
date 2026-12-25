@@ -848,12 +848,16 @@ pub fn extract_activity_timeline(
     let mut finished_tracks: Vec<ActivityTrack> = Vec::new();
     let mut active: Vec<LiveTrack> = Vec::new();
     let mut next_id = 1u32;
+    let mut ever_healthy = false;
     let mut was_degraded = false;
     let degraded_limit = ((total_links as f32) * 0.90).floor() as usize;
 
     for (idx, frame) in frames.iter().enumerate() {
         let ts_ms = frame.log_ts_ms.unwrap_or((idx as u64) * 500);
-        let degraded = total_links > 0 && frame.online_links < degraded_limit;
+        if total_links > 0 && frame.online_links >= degraded_limit {
+            ever_healthy = true;
+        }
+        let degraded = ever_healthy && total_links > 0 && frame.online_links < degraded_limit;
         if degraded && !was_degraded {
             events.push(ActivityEvent::CoverageDegraded {
                 ts_ms,
@@ -975,11 +979,296 @@ pub fn extract_activity_timeline(
         });
     }
     finished_tracks.sort_by_key(|t| t.id);
+    events.sort_by_key(ActivityEvent::jump_ms);
 
     ActivityTimeline {
         events,
         tracks: finished_tracks,
     }
+}
+
+/// Incremental frame-by-frame activity & trail tracker for live or replayed 2D floorplans.
+pub struct IncrementalActivityTracker {
+    total_links: usize,
+    ever_healthy: bool,
+    was_degraded: bool,
+    next_id: u32,
+    active: Vec<LiveTrack>,
+    finished_tracks: Vec<ActivityTrack>,
+    recent_events: Vec<ActivityEvent>,
+    combined_tracks: Vec<ActivityTrack>,
+}
+
+impl IncrementalActivityTracker {
+    /// Create a new incremental tracker for a mesh with `total_links` configured links.
+    #[must_use]
+    pub fn new(total_links: usize) -> Self {
+        Self {
+            total_links,
+            ever_healthy: false,
+            was_degraded: false,
+            next_id: 1,
+            active: Vec::new(),
+            finished_tracks: Vec::new(),
+            recent_events: Vec::new(),
+            combined_tracks: Vec::new(),
+        }
+    }
+
+    /// Clear all active tracks and event history.
+    pub fn clear(&mut self) {
+        self.ever_healthy = false;
+        self.was_degraded = false;
+        self.next_id = 1;
+        self.active.clear();
+        self.finished_tracks.clear();
+        self.recent_events.clear();
+        self.combined_tracks.clear();
+    }
+
+    /// Reset link count and clear history when switching floorplans.
+    pub fn reset_for_links(&mut self, total_links: usize) {
+        self.total_links = total_links;
+        self.clear();
+    }
+
+    fn push_event(&mut self, ev: ActivityEvent) {
+        const MAX_EVENTS: usize = 24;
+        self.recent_events.push(ev);
+        if self.recent_events.len() > MAX_EVENTS {
+            let extra = self.recent_events.len() - MAX_EVENTS;
+            self.recent_events.drain(0..extra);
+        }
+    }
+
+    /// Ingest one reconstructed frame and update fading trails + recent plain-English events.
+    pub fn push_frame(&mut self, fp: &HomeFloorplan, frame: &RtiReconstruction) {
+        const MAX_MATCH_DIST_M: f32 = 2.0;
+        const MAX_TRACK_IDLE_MS: u64 = 6_000;
+        const LINGER_THRESHOLD_MS: u64 = 5_000;
+        const MAX_FINISHED_TRACKS: usize = 12;
+
+        let ts_ms = frame.log_ts_ms.unwrap_or(0);
+        let degraded_limit = ((self.total_links as f32) * 0.90).floor() as usize;
+        if self.total_links > 0 && frame.online_links >= degraded_limit {
+            self.ever_healthy = true;
+        }
+        let degraded =
+            self.ever_healthy && self.total_links > 0 && frame.online_links < degraded_limit;
+        if degraded && !self.was_degraded {
+            self.push_event(ActivityEvent::CoverageDegraded {
+                ts_ms,
+                active_links: frame.online_links,
+                total_links: self.total_links,
+            });
+        }
+        self.was_degraded = degraded;
+
+        let prev = std::mem::take(&mut self.active);
+        for t in prev {
+            if ts_ms.saturating_sub(t.last_ts_ms) > MAX_TRACK_IDLE_MS {
+                self.finished_tracks.push(ActivityTrack {
+                    id: t.id,
+                    points: t.points,
+                });
+            } else {
+                self.active.push(t);
+            }
+        }
+        if self.finished_tracks.len() > MAX_FINISHED_TRACKS {
+            let extra = self.finished_tracks.len() - MAX_FINISHED_TRACKS;
+            self.finished_tracks.drain(0..extra);
+        }
+
+        let mut matched_tracks = vec![false; self.active.len()];
+        let mut new_events = Vec::new();
+        for hs in &frame.hotspots {
+            let mut best: Option<(usize, f32)> = None;
+            for (ti, t) in self.active.iter().enumerate() {
+                if matched_tracks[ti] {
+                    continue;
+                }
+                let d = (hs.x_m - t.last_x).hypot(hs.y_m - t.last_y);
+                if d <= MAX_MATCH_DIST_M && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((ti, d));
+                }
+            }
+            let zone = fp.zone_name_at(hs.x_m, hs.y_m);
+            if let Some((ti, dist)) = best {
+                matched_tracks[ti] = true;
+                let t = &mut self.active[ti];
+                let dt_s = (ts_ms.saturating_sub(t.last_ts_ms) as f32 / 1_000.0).max(0.25);
+                let speed_mps = (dist / dt_s).clamp(0.0, 6.0);
+                if zone != t.zone {
+                    new_events.push(ActivityEvent::ZoneCrossed {
+                        start_ms: t.last_ts_ms,
+                        end_ms: ts_ms,
+                        track_id: t.id,
+                        from_zone: t.zone.clone(),
+                        to_zone: zone.clone(),
+                        speed_mps,
+                        peak_db: hs.peak_attenuation,
+                        uncertainty_m: hs.uncertainty_radius_m,
+                    });
+                    t.zone = zone;
+                    t.zone_enter_ms = ts_ms;
+                    t.zone_peak_sum = hs.peak_attenuation;
+                    t.zone_peak_count = 1;
+                    t.linger_emitted = false;
+                } else {
+                    t.zone_peak_sum += hs.peak_attenuation;
+                    t.zone_peak_count += 1;
+                    let held_ms = ts_ms.saturating_sub(t.zone_enter_ms);
+                    if !t.linger_emitted && held_ms >= LINGER_THRESHOLD_MS {
+                        t.linger_emitted = true;
+                        new_events.push(ActivityEvent::ZoneLingered {
+                            start_ms: t.zone_enter_ms,
+                            end_ms: ts_ms,
+                            track_id: t.id,
+                            zone: t.zone.clone(),
+                            duration_s: held_ms as f32 / 1_000.0,
+                            peak_db: t.zone_peak_sum / (t.zone_peak_count.max(1) as f32),
+                        });
+                    }
+                }
+                t.last_ts_ms = ts_ms;
+                t.last_x = hs.x_m;
+                t.last_y = hs.y_m;
+                t.points.push(TrackPoint {
+                    ts_ms,
+                    x_m: hs.x_m,
+                    y_m: hs.y_m,
+                    peak_db: hs.peak_attenuation,
+                });
+                if t.points.len() > 64 {
+                    t.points.remove(0);
+                }
+            } else {
+                let id = self.next_id;
+                self.next_id += 1;
+                new_events.push(ActivityEvent::ZoneEntered {
+                    ts_ms,
+                    track_id: id,
+                    zone: zone.clone(),
+                    peak_db: hs.peak_attenuation,
+                    uncertainty_m: hs.uncertainty_radius_m,
+                });
+                self.active.push(LiveTrack {
+                    id,
+                    last_ts_ms: ts_ms,
+                    last_x: hs.x_m,
+                    last_y: hs.y_m,
+                    zone,
+                    zone_enter_ms: ts_ms,
+                    zone_peak_sum: hs.peak_attenuation,
+                    zone_peak_count: 1,
+                    linger_emitted: false,
+                    points: vec![TrackPoint {
+                        ts_ms,
+                        x_m: hs.x_m,
+                        y_m: hs.y_m,
+                        peak_db: hs.peak_attenuation,
+                    }],
+                });
+                matched_tracks.push(true);
+            }
+        }
+        for ev in new_events {
+            self.push_event(ev);
+        }
+
+        self.combined_tracks.clear();
+        for t in &self.finished_tracks {
+            self.combined_tracks.push(t.clone());
+        }
+        for t in &self.active {
+            self.combined_tracks.push(ActivityTrack {
+                id: t.id,
+                points: t.points.clone(),
+            });
+        }
+    }
+
+    /// Return active and recently completed trails.
+    #[must_use]
+    pub fn tracks(&self) -> &[ActivityTrack] {
+        &self.combined_tracks
+    }
+
+    /// Return the most recent chronological events (up to 24).
+    #[must_use]
+    pub fn recent_events(&self) -> &[ActivityEvent] {
+        &self.recent_events
+    }
+}
+
+/// Build a summary reconstruction holding per-cell and per-link peak attenuation across `frames`.
+#[must_use]
+pub fn cumulative_peak_field(frames: &[RtiReconstruction]) -> Option<RtiReconstruction> {
+    let first = frames.first()?;
+    let n_cells = first.nx * first.ny;
+    let mut field = vec![0.0_f32; n_cells];
+    let mut std_min = vec![f32::INFINITY; n_cells];
+    let n_links = frames
+        .iter()
+        .map(|f| f.link_deltas_db.len())
+        .max()
+        .unwrap_or(0);
+    let mut link_deltas = vec![0.0_f32; n_links];
+    let mut max_online = 0usize;
+    let mut last_ts = None;
+    let mut peak_hs: Option<crate::rti::RtiHotspot> = None;
+
+    for f in frames {
+        if f.field.len() == n_cells {
+            for (dst, &v) in field.iter_mut().zip(&f.field) {
+                if v > *dst {
+                    *dst = v;
+                }
+            }
+        }
+        if f.posterior_std.len() == n_cells {
+            for (dst, &v) in std_min.iter_mut().zip(&f.posterior_std) {
+                if v < *dst {
+                    *dst = v;
+                }
+            }
+        }
+        for (dst, &v) in link_deltas.iter_mut().zip(&f.link_deltas_db) {
+            if v > *dst {
+                *dst = v;
+            }
+        }
+        max_online = max_online.max(f.online_links);
+        last_ts = f.log_ts_ms.or(last_ts);
+        for hs in &f.hotspots {
+            if peak_hs
+                .as_ref()
+                .is_none_or(|p| hs.peak_attenuation > p.peak_attenuation)
+            {
+                peak_hs = Some(*hs);
+            }
+        }
+    }
+    for s in &mut std_min {
+        if !s.is_finite() {
+            *s = 0.25;
+        }
+    }
+    let max_value = field.iter().copied().fold(0.0_f32, f32::max).max(1.5);
+    Some(RtiReconstruction {
+        source: first.source,
+        nx: first.nx,
+        ny: first.ny,
+        field,
+        posterior_std: std_min,
+        link_deltas_db: link_deltas,
+        hotspots: peak_hs.into_iter().collect(),
+        max_value,
+        alert_threshold: first.alert_threshold,
+        online_links: max_online,
+        log_ts_ms: last_ts,
+    })
 }
 
 /// Format an [`ActivityTimeline`] as a clean plain-text log for the terminal.
@@ -1144,6 +1433,10 @@ pub struct HomeMapRenderConfig<'a> {
     pub transparent_room_bg: bool,
     /// Optional selected node ID highlighted in edit mode.
     pub selected_node_id: Option<usize>,
+    /// Draw RF mesh links between nodes (perturbed links highlight in amber/accent).
+    pub show_links: bool,
+    /// Draw full track history without the live 14 s fading cutoff (for summary PNGs).
+    pub show_all_trails: bool,
 }
 
 /// Render the 2D studio floorplan into an opaque RGB [`FrameBuffer`] (for PNG export and desktop UI).
@@ -1157,8 +1450,188 @@ pub fn render_home_map(
         ));
     }
     let mut fb = FrameBuffer::new(cfg.width, cfg.height, tokens::CHASSIS);
-    draw_home_map_onto(&mut fb, fp, cfg);
+    draw_home_map_onto(&mut fb, fp, cfg, cfg.width);
     Ok(fb)
+}
+
+/// Render a wide summary PNG showing cumulative peak attenuation, full trails, RF beams,
+/// and a right-hand chronological Activity Log sidebar (when `width >= 1000`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_home_summary_png(
+    fp: &HomeFloorplan,
+    frames: &[RtiReconstruction],
+    timeline: &ActivityTimeline,
+    total_links: usize,
+    width: u32,
+    height: u32,
+    palette: PaletteKind,
+    source: SourceKind,
+) -> Result<Vec<u8>, CoreError> {
+    if width < 640 || height < 420 {
+        return Err(CoreError::Render(
+            "home summary viewport must be at least 640x420 pixels".to_owned(),
+        ));
+    }
+    let peak = cumulative_peak_field(frames);
+    let mut fb = FrameBuffer::new(width, height, tokens::CHASSIS);
+    let sidebar_w = if width >= 1000 { 340u32 } else { 0u32 };
+    let map_w = width - sidebar_w;
+    let first_ms = frames.first().and_then(|r| r.log_ts_ms).unwrap_or(0);
+    let last_ms = frames.last().and_then(|r| r.log_ts_ms).unwrap_or(first_ms);
+
+    draw_home_map_onto(
+        &mut fb,
+        fp,
+        HomeMapRenderConfig {
+            width: map_w,
+            height,
+            palette,
+            source,
+            at_ms: Some(last_ms),
+            recon: peak.as_ref(),
+            coverage: None,
+            tracks: &timeline.tracks,
+            offline_node_ids: &[],
+            total_links,
+            transparent_room_bg: false,
+            selected_node_id: None,
+            show_links: true,
+            show_all_trails: true,
+        },
+        width,
+    );
+
+    if sidebar_w > 0 {
+        let sx = map_w as i32;
+        let sw = sidebar_w as i32;
+        let border = Rgb8::new(0x36, 0x45, 0x5A);
+        let panel_bg = Rgb8::new(0x0E, 0x13, 0x1B);
+        let accent = match palette {
+            PaletteKind::RadioLight => tokens::AMBER_ACCENT,
+            PaletteKind::Mono => tokens::TEXT_PRIMARY,
+        };
+        let cyan = match palette {
+            PaletteKind::RadioLight => Rgb8::new(0x46, 0xC8, 0xE2),
+            PaletteKind::Mono => Rgb8::new(0xD0, 0xD0, 0xD0),
+        };
+        let red = Rgb8::new(0xE0, 0x6A, 0x6A);
+
+        fb.fill_rect(sx, 39, sw, height as i32 - 67, panel_bg);
+        fb.vline(sx, 39, height as i32 - 29, border);
+        fb.draw_text_aa(
+            (sx + 14) as f32,
+            52.0,
+            &format!(
+                "ACTIVITY LOG ({} EVENTS · {} FRAMES)",
+                timeline.events.len(),
+                frames.len()
+            ),
+            8.8,
+            1.08,
+            tokens::TEXT_PRIMARY,
+            0.96,
+        );
+        let span_s = last_ms.saturating_sub(first_ms) as f32 / 1_000.0;
+        fb.draw_text_aa(
+            (sx + 14) as f32,
+            68.0,
+            &format!("CUMULATIVE PEAK FIELD · {span_s:.1} s SPAN"),
+            7.8,
+            1.04,
+            tokens::TEXT_MUTED,
+            0.88,
+        );
+        fb.hline(sx + 12, sx + sw - 12, 82, Rgb8::new(0x25, 0x31, 0x42));
+
+        let mut cy = 94.0_f32;
+        let max_y = height as f32 - 42.0;
+        if timeline.events.is_empty() {
+            fb.draw_text_aa(
+                (sx + 14) as f32,
+                cy,
+                "No zone events detected.",
+                8.4,
+                1.05,
+                tokens::TEXT_MUTED,
+                0.9,
+            );
+            fb.draw_text_aa(
+                (sx + 14) as f32,
+                cy + 14.0,
+                "Quiet log != empty room.",
+                8.0,
+                1.02,
+                tokens::TEXT_MUTED,
+                0.85,
+            );
+        } else {
+            for ev in &timeline.events {
+                if cy > max_y - 26.0 {
+                    fb.draw_text_aa(
+                        (sx + 14) as f32,
+                        cy,
+                        "...more events omitted",
+                        7.8,
+                        1.0,
+                        tokens::TEXT_MUTED,
+                        0.85,
+                    );
+                    break;
+                }
+                let col = match ev {
+                    ActivityEvent::ZoneEntered { .. } | ActivityEvent::ZoneCrossed { .. } => cyan,
+                    ActivityEvent::ZoneLingered { .. } => accent,
+                    ActivityEvent::CoverageDegraded { .. } => red,
+                };
+                let ms = ev.jump_ms();
+                let ts = format!(
+                    "T+{:02}:{:02}.{}",
+                    ms / 60_000,
+                    (ms % 60_000) / 1_000,
+                    (ms % 1_000) / 100
+                );
+                fb.fill_circle_aa((sx + 18) as f32, cy + 4.0, 2.8, col, 0.94);
+                fb.draw_text_aa((sx + 26) as f32, cy, &ts, 8.0, 1.05, col, 0.96);
+                cy += 12.5;
+                for line in wrap_ascii(&ev.describe(), 40).into_iter().take(2) {
+                    if cy > max_y {
+                        break;
+                    }
+                    fb.draw_text_aa(
+                        (sx + 26) as f32,
+                        cy,
+                        &line,
+                        7.8,
+                        1.02,
+                        tokens::TEXT_PRIMARY,
+                        0.88,
+                    );
+                    cy += 11.5;
+                }
+                cy += 7.0;
+            }
+        }
+    }
+
+    Ok(fb.to_png_bytes())
+}
+
+fn wrap_ascii(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if !cur.is_empty() && cur.len() + 1 + word.len() > max_chars {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 /// Render the 2D studio floorplan into an RGBA buffer (with transparent room interior when
@@ -1174,7 +1647,7 @@ pub fn render_home_map_rgba(
     }
     let mut fb = FrameBuffer::new(cfg.width, cfg.height, Rgb8::new(0x0B, 0x0F, 0x16));
     let marker_bg = Rgb8::new(0x0B, 0x0F, 0x16);
-    draw_home_map_onto(&mut fb, fp, cfg);
+    draw_home_map_onto(&mut fb, fp, cfg, cfg.width);
 
     let b = home_map_plot_bounds(fp, cfg.width, cfg.height);
     let w = cfg.width as usize;
@@ -1198,7 +1671,12 @@ pub fn render_home_map_rgba(
     Ok(rgba)
 }
 
-fn draw_home_map_onto(fb: &mut FrameBuffer, fp: &HomeFloorplan, cfg: HomeMapRenderConfig<'_>) {
+fn draw_home_map_onto(
+    fb: &mut FrameBuffer,
+    fp: &HomeFloorplan,
+    cfg: HomeMapRenderConfig<'_>,
+    chrome_width: u32,
+) {
     let lut = PaletteLut::cached(cfg.palette);
     let accent = match cfg.palette {
         PaletteKind::RadioLight => tokens::AMBER_ACCENT,
@@ -1311,6 +1789,35 @@ fn draw_home_map_onto(fb: &mut FrameBuffer, fp: &HomeFloorplan, cfg: HomeMapRend
         }
     }
 
+    // 3b. Optional RF mesh link beams (faint calm links + glowing amber perturbed beams)
+    if cfg.show_links && fp.nodes.len() >= 2 {
+        let mut link_idx = 0usize;
+        for i in 0..fp.nodes.len() {
+            for j in (i + 1)..fp.nodes.len() {
+                let na = &fp.nodes[i];
+                let nb = &fp.nodes[j];
+                let idx = link_idx;
+                link_idx += 1;
+                if cfg.offline_node_ids.contains(&na.id) || cfg.offline_node_ids.contains(&nb.id) {
+                    continue;
+                }
+                let delta_db = cfg
+                    .recon
+                    .and_then(|r| r.link_deltas_db.get(idx).copied())
+                    .unwrap_or(0.0);
+                let (x0, y0) = b.to_px(na.x_m, na.y_m);
+                let (x1, y1) = b.to_px(nb.x_m, nb.y_m);
+                if delta_db > 0.75 {
+                    let t = ((delta_db - 0.75) / 3.0).clamp(0.0, 1.0);
+                    fb.draw_line_aa(x0, y0, x1, y1, 1.15 + t * 1.35, accent, 0.30 + t * 0.52);
+                } else {
+                    let alpha = if cfg.transparent_room_bg { 0.14 } else { 0.22 };
+                    fb.draw_line_aa(x0, y0, x1, y1, 0.75, Rgb8::new(0x28, 0x38, 0x4A), alpha);
+                }
+            }
+        }
+    }
+
     // 4. Named zones & hatched blind spots outside the ring
     for z in &fp.zones {
         let (p0x, p0y) = b.to_px(z.x_min, z.y_max);
@@ -1322,25 +1829,23 @@ fn draw_home_map_onto(fb: &mut FrameBuffer, fp: &HomeFloorplan, cfg: HomeMapRend
         );
         if z.outside_ring {
             fb.fill_rect_alpha(x0, y0, rw, rh, Rgb8::new(0x1E, 0x22, 0x2A), 0.55);
-            // Diagonal hatch indicating blind area outside sensor ring
+            // Exact rectangle-clipped diagonal hatch across the entire blind zone.
             let mut sx = -rh;
             while sx < rw {
-                let xa = (x0 + sx).max(x0);
-                let ya = y0 + (xa - (x0 + sx));
-                let xb = (x0 + sx + rh).min(x0 + rw - 1);
-                let yb = y0 + (xb - (x0 + sx));
-                if xa < xb && ya >= y0 && yb < y0 + rh {
+                let t_min = 0.max(-sx);
+                let t_max = (rh - 1).min((rw - 1) - sx);
+                if t_min < t_max {
                     fb.draw_line_aa(
-                        xa as f32,
-                        ya as f32,
-                        xb as f32,
-                        yb as f32,
+                        (x0 + sx + t_min) as f32,
+                        (y0 + t_min) as f32,
+                        (x0 + sx + t_max) as f32,
+                        (y0 + t_max) as f32,
                         1.0,
-                        Rgb8::new(0x52, 0x5B, 0x6A),
-                        0.55,
+                        Rgb8::new(0x5A, 0x64, 0x76),
+                        0.60,
                     );
                 }
-                sx += 12;
+                sx += 10;
             }
         }
         fb.stroke_rect(
@@ -1394,26 +1899,52 @@ fn draw_home_map_onto(fb: &mut FrameBuffer, fp: &HomeFloorplan, cfg: HomeMapRend
         fb.draw_line_aa(x0, y0, x1, y1, 2.6, wall_col, 0.92);
     }
 
-    // 6. Fading motion trail breadcrumbs up to `cfg.at_ms`
+    // 6. Motion trail breadcrumbs (all history for summary PNGs, fading 14 s window live)
     let now_ms = cfg.at_ms.unwrap_or(u64::MAX);
     for track in cfg.tracks {
-        let trail: Vec<&TrackPoint> = track
-            .points
-            .iter()
-            .filter(|p| p.ts_ms <= now_ms && now_ms.saturating_sub(p.ts_ms) <= 14_000)
-            .collect();
-        for pair in trail.windows(2) {
-            let age = now_ms.saturating_sub(pair[1].ts_ms) as f32 / 14_000.0;
-            let alpha = (1.0 - age).clamp(0.18, 0.85);
+        let trail: Vec<&TrackPoint> = if cfg.show_all_trails {
+            track.points.iter().collect()
+        } else {
+            track
+                .points
+                .iter()
+                .filter(|p| p.ts_ms <= now_ms && now_ms.saturating_sub(p.ts_ms) <= 14_000)
+                .collect()
+        };
+        let n_pts = trail.len().max(1) as f32;
+        for (idx, pair) in trail.windows(2).enumerate() {
+            let alpha = if cfg.show_all_trails {
+                0.30 + 0.60 * ((idx + 1) as f32 / n_pts)
+            } else {
+                let age = now_ms.saturating_sub(pair[1].ts_ms) as f32 / 14_000.0;
+                (1.0 - age).clamp(0.18, 0.85)
+            };
             let (x0, y0) = b.to_px(pair[0].x_m, pair[0].y_m);
             let (x1, y1) = b.to_px(pair[1].x_m, pair[1].y_m);
-            fb.draw_line_aa(x0, y0, x1, y1, 1.8, cyan, alpha);
+            fb.draw_line_aa(
+                x0,
+                y0,
+                x1,
+                y1,
+                if cfg.show_all_trails { 2.2 } else { 1.8 },
+                cyan,
+                alpha,
+            );
         }
-        for p in &trail {
-            let age = now_ms.saturating_sub(p.ts_ms) as f32 / 14_000.0;
-            let alpha = (1.0 - age).clamp(0.22, 0.90);
+        for (idx, p) in trail.iter().enumerate() {
+            let alpha = if cfg.show_all_trails {
+                0.35 + 0.60 * ((idx + 1) as f32 / n_pts)
+            } else {
+                let age = now_ms.saturating_sub(p.ts_ms) as f32 / 14_000.0;
+                (1.0 - age).clamp(0.22, 0.90)
+            };
             let (px, py) = b.to_px(p.x_m, p.y_m);
-            fb.fill_circle_aa(px, py, 2.5, cyan, alpha);
+            let r = if cfg.show_all_trails && (idx == 0 || idx + 1 == trail.len()) {
+                4.0
+            } else {
+                2.5
+            };
+            fb.fill_circle_aa(px, py, r, cyan, alpha);
         }
     }
 
@@ -1454,10 +1985,27 @@ fn draw_home_map_onto(fb: &mut FrameBuffer, fp: &HomeFloorplan, cfg: HomeMapRend
             fb.fill_circle_aa(px, py, 5.0, online_col, 0.96);
             fb.draw_circle_ring_aa(px, py, 6.0, 1.0, Rgb8::new(0x0B, 0x0F, 0x16), 0.85);
         }
+        let label = format!("N{}", n.id);
+        let dx = if n.x_m > hx - 0.35 {
+            9.0
+        } else if n.x_m < -hx + 0.35 {
+            -23.0
+        } else {
+            -7.0
+        };
+        let dy = if n.y_m > hy - 0.35 {
+            -16.0
+        } else if n.y_m < -hy + 0.35 {
+            10.0
+        } else {
+            -4.0
+        };
+        let lx = (px + dx).clamp(b.x as f32 + 3.0, (b.x + b.w - 22) as f32);
+        let ly = (py + dy).clamp(b.y as f32 + 3.0, (b.y + b.h - 24) as f32);
         fb.draw_text_aa(
-            px + 7.0,
-            py - 3.0,
-            &format!("N{}", n.id),
+            lx,
+            ly,
+            &label,
             7.8,
             1.0,
             if offline {
@@ -1465,13 +2013,55 @@ fn draw_home_map_onto(fb: &mut FrameBuffer, fp: &HomeFloorplan, cfg: HomeMapRend
             } else {
                 tokens::TEXT_PRIMARY
             },
-            0.9,
+            0.94,
         );
     }
 
+    // 8b. 1-meter scale bar (bottom-left) and compact legend (bottom-right)
+    let bar_px = b.scale.clamp(24.0, 140.0);
+    let meters = bar_px / b.scale.max(1.0);
+    let sbx = (b.x + 12) as f32;
+    let sby = (b.y + b.h - 11) as f32;
+    fb.draw_line_aa(sbx, sby, sbx + bar_px, sby, 1.5, wall_col, 0.9);
+    fb.draw_line_aa(sbx, sby - 4.0, sbx, sby + 2.0, 1.2, wall_col, 0.9);
+    fb.draw_line_aa(
+        sbx + bar_px,
+        sby - 4.0,
+        sbx + bar_px,
+        sby + 2.0,
+        1.2,
+        wall_col,
+        0.9,
+    );
+    fb.draw_text_aa(
+        sbx + bar_px + 6.0,
+        sby - 5.0,
+        &format!("{meters:.1} m"),
+        7.5,
+        1.0,
+        tokens::TEXT_MUTED,
+        0.92,
+    );
+    if b.w >= 460 {
+        let items: [(Rgb8, &str); 5] = [
+            (online_col, "ONLINE"),
+            (Rgb8::new(0xA8, 0x4E, 0x4E), "OFFLINE"),
+            (Rgb8::new(0x6E, 0x76, 0x86), "BLIND"),
+            (accent, "BEAM"),
+            (cyan, "TRAIL"),
+        ];
+        let mut lx = (b.x + b.w - 305) as f32;
+        let ly = (b.y + b.h - 15) as f32;
+        for (col, name) in items {
+            fb.fill_circle_aa(lx, ly + 3.0, 3.0, col, 0.92);
+            fb.draw_text_aa(lx + 6.0, ly - 1.0, name, 7.2, 1.0, tokens::TEXT_MUTED, 0.9);
+            lx += name.len() as f32 * 5.2 + 24.0;
+        }
+    }
+
     // 9. Studio header & footer chrome
-    fb.fill_rect(0, 0, cfg.width as i32, 38, tokens::BAR_BG);
-    fb.hline(0, cfg.width as i32 - 1, 38, border_col);
+    fb.fill_rect(0, 0, chrome_width as i32, 38, tokens::BAR_BG);
+    fb.hline(0, chrome_width as i32 - 1, 38, border_col);
     let badge = cfg.source.badge();
     let badge_w = (badge.len() as i32 * 7 + 16).max(66);
     fb.fill_rounded_rect_aa(
@@ -1517,11 +2107,16 @@ fn draw_home_map_onto(fb: &mut FrameBuffer, fp: &HomeFloorplan, cfg: HomeMapRend
     fb.fill_rect(
         0,
         cfg.height as i32 - 28,
-        cfg.width as i32,
+        chrome_width as i32,
         28,
         tokens::BAR_BG,
     );
-    fb.hline(0, cfg.width as i32 - 1, cfg.height as i32 - 28, border_col);
+    fb.hline(
+        0,
+        chrome_width as i32 - 1,
+        cfg.height as i32 - 28,
+        border_col,
+    );
     fb.draw_text_aa(
         14.0,
         cfg.height as f32 - 18.0,
@@ -1626,6 +2221,8 @@ mod tests {
                 total_links: 66,
                 transparent_room_bg: false,
                 selected_node_id: Some(0),
+                show_links: true,
+                show_all_trails: false,
             },
         )
         .unwrap();
@@ -1646,10 +2243,32 @@ mod tests {
                 total_links: 66,
                 transparent_room_bg: true,
                 selected_node_id: None,
+                show_links: false,
+                show_all_trails: false,
             },
         )
         .unwrap();
         assert_eq!(rgba.len(), 800 * 600 * 4);
         assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0));
+
+        // Verify summary PNG with sidebar and IncrementalActivityTracker.
+        let mut inc = IncrementalActivityTracker::new(66);
+        for f in &frames {
+            inc.push_frame(&fp, f);
+        }
+        assert!(!inc.recent_events().is_empty());
+        assert!(!inc.tracks().is_empty());
+        let summary_png = render_home_summary_png(
+            &fp,
+            &frames,
+            &tl,
+            66,
+            1200,
+            720,
+            PaletteKind::RadioLight,
+            SourceKind::Synthetic,
+        )
+        .unwrap();
+        assert_eq!(&summary_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

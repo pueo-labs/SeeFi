@@ -24,6 +24,8 @@ pub struct ChannelLoad {
     pub overlapping_aps: usize,
     /// Power-weighted congestion score in relative milliwatt-equivalent units (`sum 10^((rssi+100)/20)`).
     pub load_score: f32,
+    /// Strongest overlapping AP RSSI in dBm, if any beacon overlapped this channel.
+    pub peak_rssi_dbm: Option<f32>,
 }
 
 /// Actionable home Wi-Fi channel summary built from a single scan list.
@@ -57,6 +59,7 @@ pub fn analyze_home_wifi(obs: &[WifiScanObservation]) -> HomeWifiReport {
     for ch in 1u16..=11 {
         let mut count = 0usize;
         let mut load = 0.0_f32;
+        let mut peak: Option<f32> = None;
         for o in obs.iter().filter(|o| o.band == WifiBand::Band24Ghz) {
             let diff = o.channel.abs_diff(ch);
             // 802.11 2.4 GHz channels are 22 MHz wide spaced 5 MHz apart -> overlap up to ±4 channels.
@@ -70,6 +73,7 @@ pub fn analyze_home_wifi(obs: &[WifiScanObservation]) -> HomeWifiReport {
                 };
                 count += 1;
                 load += ap_weight(o.rssi_dbm) * overlap;
+                peak = Some(peak.map_or(o.rssi_dbm, |p| p.max(o.rssi_dbm)));
             }
         }
         band_24.push(ChannelLoad {
@@ -77,6 +81,7 @@ pub fn analyze_home_wifi(obs: &[WifiScanObservation]) -> HomeWifiReport {
             band: WifiBand::Band24Ghz,
             overlapping_aps: count,
             load_score: load,
+            peak_rssi_dbm: peak,
         });
     }
 
@@ -95,23 +100,27 @@ pub fn analyze_home_wifi(obs: &[WifiScanObservation]) -> HomeWifiReport {
         })
         .unwrap_or(1);
 
-    let mut counts_5: BTreeMap<u16, (usize, f32)> = BTreeMap::new();
+    let mut counts_5: BTreeMap<u16, (usize, f32, Option<f32>)> = BTreeMap::new();
     for ch in STANDARD_5_NON_DFS {
-        counts_5.insert(ch, (0, 0.0));
+        counts_5.insert(ch, (0, 0.0, None));
     }
     for o in obs.iter().filter(|o| o.band == WifiBand::Band5Ghz) {
-        let entry = counts_5.entry(o.channel).or_insert((0, 0.0));
+        let entry = counts_5.entry(o.channel).or_insert((0, 0.0, None));
         entry.0 += 1;
         entry.1 += ap_weight(o.rssi_dbm);
+        entry.2 = Some(entry.2.map_or(o.rssi_dbm, |p| p.max(o.rssi_dbm)));
     }
     let band_5: Vec<ChannelLoad> = counts_5
         .into_iter()
-        .map(|(channel, (overlapping_aps, load_score))| ChannelLoad {
-            channel,
-            band: WifiBand::Band5Ghz,
-            overlapping_aps,
-            load_score,
-        })
+        .map(
+            |(channel, (overlapping_aps, load_score, peak_rssi_dbm))| ChannelLoad {
+                channel,
+                band: WifiBand::Band5Ghz,
+                overlapping_aps,
+                load_score,
+                peak_rssi_dbm,
+            },
+        )
         .collect();
 
     let best_5_channel = STANDARD_5_NON_DFS
@@ -260,21 +269,36 @@ pub fn render_home_wifi_png(
             "SEEFI HOME WI-FI CHECK · {} BEACONS · 2.4G PICK CH {} · 5G PICK CH {}",
             report.total_aps, report.best_24_channel, report.best_5_channel
         ),
-        10.5,
-        1.15,
+        10.0,
+        1.12,
         tokens::TEXT_PRIMARY,
         0.96,
     );
+    if width >= 820 {
+        let items = [
+            (good, "RECOMMENDED"),
+            (accent, "CROWDED"),
+            (muted_bar, "MODERATE"),
+        ];
+        let mut lx = width as f32 - 285.0;
+        for (col, label) in items {
+            fb.fill_rect(lx as i32, 16, 10, 10, col);
+            fb.draw_text_aa(lx + 14.0, 16.0, label, 7.6, 1.0, tokens::TEXT_MUTED, 0.92);
+            lx += label.len() as f32 * 5.6 + 28.0;
+        }
+    }
 
+    let panel_h = (height as i32 - 144) / 2;
     draw_band_bars(
         &mut fb,
-        "2.4 GHZ OVERLAPPING CHANNEL CONGESTION",
+        "2.4 GHZ OVERLAPPING CHANNEL CONGESTION  (* = NON-OVERLAPPING 1 / 6 / 11)",
         &report.band_24,
         report.best_24_channel,
+        true,
         24,
-        64,
+        62,
         width as i32 - 48,
-        (height as i32 - 140) / 2,
+        panel_h,
         good,
         muted_bar,
         accent,
@@ -285,22 +309,29 @@ pub fn render_home_wifi_png(
         "5 GHZ NON-DFS CHANNEL CROWDING",
         &report.band_5,
         report.best_5_channel,
+        false,
         24,
-        82 + (height as i32 - 140) / 2,
+        82 + panel_h,
         width as i32 - 48,
-        (height as i32 - 140) / 2,
+        panel_h,
         good,
         muted_bar,
         accent,
         border,
     );
 
+    fb.fill_rect(0, height as i32 - 30, width as i32, 30, tokens::BAR_BG);
+    fb.hline(0, width as i32 - 1, height as i32 - 30, border);
+    let strongest = report.strongest_ap.as_ref().map_or_else(
+        || "NO AP DETECTED".to_owned(),
+        |(id, band, ch, rssi)| format!("STRONGEST: {id} ({} CH {ch}, {rssi:.0} dBm)", band.label()),
+    );
     fb.draw_text_aa(
         18.0,
-        height as f32 - 20.0,
-        "SCAN LIST BEACONS ONLY (APPROX) · DOES NOT MEASURE AIRTIME OR MICROWAVE INTERFERENCE",
-        8.2,
-        1.05,
+        height as f32 - 19.0,
+        &format!("SCAN LIST BEACONS ONLY (APPROX) · NO AIRTIME / MICROWAVE DATA · {strongest}"),
+        7.8,
+        1.03,
         tokens::TEXT_MUTED,
         0.9,
     );
@@ -313,6 +344,7 @@ fn draw_band_bars(
     title: &str,
     channels: &[ChannelLoad],
     best_ch: u16,
+    mark_non_overlap: bool,
     x: i32,
     y: i32,
     w: i32,
@@ -328,8 +360,8 @@ fn draw_band_bars(
         (x + 12) as f32,
         (y + 10) as f32,
         title,
-        9.0,
-        1.1,
+        8.6,
+        1.08,
         tokens::TEXT_MUTED,
         0.94,
     );
@@ -340,15 +372,22 @@ fn draw_band_bars(
         .iter()
         .map(|c| c.load_score)
         .fold(1.0_f32, f32::max);
-    let slot_w = (w - 32) / channels.len() as i32;
-    let max_bar_h = (h - 58).max(16);
-    let base_y = y + h - 24;
+    let slot_w = (w - 40) / channels.len() as i32;
+    let max_bar_h = (h - 76).max(16);
+    let base_y = y + h - 28;
+    let grid_col = Rgb8::new(0x1C, 0x25, 0x33);
+    for frac in [0.25_f32, 0.50, 0.75, 1.0] {
+        let gy = base_y - (frac * max_bar_h as f32).round() as i32;
+        fb.hline(x + 14, x + w - 14, gy, grid_col);
+    }
+    fb.hline(x + 14, x + w - 14, base_y, border);
+
     for (i, c) in channels.iter().enumerate() {
-        let bx = x + 16 + i as i32 * slot_w + 4;
-        let bw = (slot_w - 8).max(6);
+        let bx = x + 20 + i as i32 * slot_w + 5;
+        let bw = (slot_w - 10).max(8);
         let bh = ((c.load_score / max_load) * max_bar_h as f32)
             .round()
-            .max(if c.overlapping_aps > 0 { 4.0 } else { 2.0 }) as i32;
+            .max(if c.overlapping_aps > 0 { 5.0 } else { 2.0 }) as i32;
         let col = if c.channel == best_ch {
             good
         } else if c.load_score > max_load * 0.65 {
@@ -357,19 +396,53 @@ fn draw_band_bars(
             bar_col
         };
         fb.fill_rect(bx, base_y - bh, bw, bh, col);
+        if c.overlapping_aps > 0 {
+            let ap_lbl = format!("{} AP", c.overlapping_aps);
+            fb.draw_text_aa(
+                (bx + bw / 2 - 12).max(x + 4) as f32,
+                (base_y - bh - 22).max(y + 24) as f32,
+                &ap_lbl,
+                7.2,
+                1.0,
+                tokens::TEXT_PRIMARY,
+                0.92,
+            );
+            if let Some(peak) = c.peak_rssi_dbm {
+                fb.draw_text_aa(
+                    (bx + bw / 2 - 15).max(x + 4) as f32,
+                    (base_y - bh - 12).max(y + 34) as f32,
+                    &format!("{peak:.0}dB"),
+                    6.8,
+                    1.0,
+                    tokens::TEXT_MUTED,
+                    0.88,
+                );
+            }
+        }
+        let is_std = mark_non_overlap && STANDARD_24_NON_OVERLAP.contains(&c.channel);
+        let ch_lbl = if is_std {
+            format!("{}*", c.channel)
+        } else {
+            format!("{}", c.channel)
+        };
         fb.draw_text_aa(
-            (bx + bw / 2 - 8) as f32,
-            (base_y + 6) as f32,
-            &format!("{}", c.channel),
+            (bx + bw / 2 - if ch_lbl.len() > 2 { 10 } else { 7 }) as f32,
+            (base_y + 7) as f32,
+            &ch_lbl,
             8.4,
             1.0,
             if c.channel == best_ch {
                 good
-            } else {
+            } else if is_std {
                 tokens::TEXT_PRIMARY
+            } else {
+                tokens::TEXT_MUTED
             },
             0.94,
         );
+        if is_std {
+            fb.hline(bx + 2, bx + bw - 2, base_y + 21, good);
+        }
     }
 }
 

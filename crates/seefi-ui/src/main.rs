@@ -732,6 +732,8 @@ impl InstrumentApp {
                                 total_links: solver.links.len(),
                                 transparent_room_bg: false,
                                 selected_node_id: None,
+                                show_links: true,
+                                show_all_trails: false,
                             },
                         )
                         .map_err(|e| e.to_string());
@@ -786,6 +788,8 @@ impl InstrumentApp {
                             total_links: solver.links.len(),
                             transparent_room_bg: false,
                             selected_node_id: None,
+                            show_links: true,
+                            show_all_trails: false,
                         },
                     )
                     .map_err(|e| e.to_string());

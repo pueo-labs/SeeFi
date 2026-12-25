@@ -174,7 +174,9 @@ fn print_help() {
         "  room-demo [--preset ranch-home|apartment|lab-room] --mesh-out <CSV> --room-out <JSON>"
     );
     println!("                                          Export synthetic Front Window RTI demo");
-    println!("  room-replay <MESH_CSV> [--room <JSON>] [--out <PNG>] [--json]");
+    println!(
+        "  room-replay <MESH_CSV> [--room <JSON>] [--out <PNG>] [--at-s <SEC>] [--apng <FILE>] [--json]"
+    );
     println!(
         "                                          Replay RTI mesh log as a zone activity timeline"
     );

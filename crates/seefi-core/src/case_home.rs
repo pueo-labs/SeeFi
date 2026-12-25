@@ -180,8 +180,8 @@ fn scenario_state(ms: u64) -> (Vec<SyntheticScatterer>, Vec<usize>) {
         targets.push(SyntheticScatterer {
             x_m: x,
             y_m: y,
-            radius_m: 0.24,
-            attenuation_db_per_m: 9.5,
+            radius_m: 0.27,
+            attenuation_db_per_m: 11.4,
             behind_wall: y > 0.2,
         });
     }
@@ -269,6 +269,224 @@ pub fn generate_front_window_scenario() -> Result<FrontWindowScenario, CoreError
         activity,
         total_links,
     })
+}
+
+/// Generate a "Busy Evening" synthetic scenario with two simultaneous crossing shadows.
+pub fn generate_busy_evening_scenario() -> Result<FrontWindowScenario, CoreError> {
+    let floorplan = HomePreset::RanchHome.floorplan();
+    let solver = RtiSolver::build(
+        floorplan.room,
+        floorplan.nodes.clone(),
+        36,
+        30,
+        0.14,
+        0.85,
+        0.22,
+    )?;
+    let total_links = solver.links.len();
+    let mut frames = Vec::with_capacity(37);
+    let mut offline_nodes = Vec::with_capacity(37);
+    for step in 0..=36u64 {
+        let ms = step * 1_000;
+        let s = step as f32;
+        let mut targets = Vec::new();
+        if (3.0..=33.0).contains(&s) {
+            let phase = ((s - 3.0) / 15.0) * std::f32::consts::PI;
+            let k = 0.5 - 0.5 * phase.cos();
+            targets.push(SyntheticScatterer {
+                x_m: lerp(2.8, -2.5, k),
+                y_m: lerp(-1.5, -1.0, k) + (s * 0.6).sin() * 0.35,
+                radius_m: 0.34,
+                attenuation_db_per_m: 14.0,
+                behind_wall: false,
+            });
+        }
+        if (5.0..=34.0).contains(&s) {
+            let phase = ((s - 5.0) / 14.5) * std::f32::consts::PI;
+            let k = 0.5 - 0.5 * phase.cos();
+            let y = lerp(-2.0, 2.0, k);
+            targets.push(SyntheticScatterer {
+                x_m: lerp(-2.6, 2.4, k),
+                y_m: y,
+                radius_m: 0.27,
+                attenuation_db_per_m: 11.4,
+                behind_wall: y > 0.2,
+            });
+        }
+        let deltas = solver.simulate_link_deltas(&targets, 0.14, 0xB057_0000 + ms);
+        let mut recon = solver.reconstruct(SourceKind::Synthetic, &deltas)?;
+        recon.log_ts_ms = Some(ms);
+        frames.push(recon);
+        offline_nodes.push(Vec::new());
+    }
+    let activity = extract_activity_timeline(&floorplan, &frames, total_links);
+    Ok(FrontWindowScenario {
+        floorplan,
+        frames,
+        offline_nodes,
+        activity,
+        total_links,
+    })
+}
+
+fn sample_polyline(waypoints: &[(f32, f32)], dist_m: f32) -> (f32, f32) {
+    let mut rem = dist_m.max(0.0);
+    for seg in waypoints.windows(2) {
+        let len = (seg[1].0 - seg[0].0).hypot(seg[1].1 - seg[0].1);
+        if len <= 1e-4 {
+            continue;
+        }
+        if rem <= len {
+            let t = rem / len;
+            return (lerp(seg[0].0, seg[1].0, t), lerp(seg[0].1, seg[1].1, t));
+        }
+        rem -= len;
+    }
+    *waypoints.last().unwrap_or(&(0.0, 0.0))
+}
+
+fn polyline_length(waypoints: &[(f32, f32)]) -> f32 {
+    waypoints
+        .windows(2)
+        .map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))
+        .sum()
+}
+
+/// Simulate a custom walk-by path across ANY user floorplan using real Wilson–Patwari RTI physics.
+pub fn simulate_custom_walkby(
+    fp: &HomeFloorplan,
+    waypoints: &[(f32, f32)],
+    speed_mps: f32,
+    lighter_profile: bool,
+) -> Result<FrontWindowScenario, CoreError> {
+    if waypoints.len() < 2 {
+        return Err(CoreError::Format(
+            "click at least 2 waypoints to simulate a walk-by".to_owned(),
+        ));
+    }
+    if fp.nodes.len() < 4 {
+        return Err(CoreError::Format(
+            "RTI simulation requires at least 4 nodes".to_owned(),
+        ));
+    }
+    let speed = speed_mps.clamp(0.4, 3.0);
+    let total_len = polyline_length(waypoints).max(0.25);
+    let walk_s = (total_len / speed).clamp(1.0, 40.0);
+    let total_s = walk_s + 4.0; // 2 s quiet lead-in + 2 s quiet tail
+    let step_s = (total_s / 80.0).max(0.5);
+    let n_steps = ((total_s / step_s).ceil() as usize + 1).min(90);
+
+    let solver = RtiSolver::build(fp.room, fp.nodes.clone(), 30, 24, 0.14, 0.85, 0.22)?;
+    let total_links = solver.links.len();
+    let (radius_m, atten) = if lighter_profile {
+        (0.27_f32, 11.4_f32)
+    } else {
+        (0.34_f32, 14.0_f32)
+    };
+    let mut frames = Vec::with_capacity(n_steps);
+    let mut offline_nodes = Vec::with_capacity(n_steps);
+    for i in 0..n_steps {
+        let t_s = (i as f32) * step_s;
+        let ms = (t_s * 1_000.0).round() as u64;
+        let targets = if t_s >= 2.0 && t_s <= 2.0 + walk_s {
+            let (x, y) = sample_polyline(waypoints, (t_s - 2.0) * speed);
+            vec![SyntheticScatterer {
+                x_m: x,
+                y_m: y,
+                radius_m,
+                attenuation_db_per_m: atten,
+                behind_wall: y > fp.room.partition_y_m,
+            }]
+        } else {
+            Vec::new()
+        };
+        let deltas = solver.simulate_link_deltas(&targets, 0.14, 0x51A1_0000 + ms);
+        let mut recon = solver.reconstruct(SourceKind::Synthetic, &deltas)?;
+        recon.log_ts_ms = Some(ms);
+        frames.push(recon);
+        offline_nodes.push(Vec::new());
+    }
+    let activity = extract_activity_timeline(fp, &frames, total_links);
+    Ok(FrontWindowScenario {
+        floorplan: fp.clone(),
+        frames,
+        offline_nodes,
+        activity,
+        total_links,
+    })
+}
+
+/// Export a custom walk-by path as a replayable RTI mesh CSV (`ts_ms,tx_id,rx_id,rssi_dbm`).
+pub fn export_custom_walkby_csv(
+    fp: &HomeFloorplan,
+    waypoints: &[(f32, f32)],
+    speed_mps: f32,
+    lighter_profile: bool,
+) -> Result<String, CoreError> {
+    if waypoints.len() < 2 {
+        return Err(CoreError::Format(
+            "click at least 2 waypoints to export a walk-by CSV".to_owned(),
+        ));
+    }
+    let speed = speed_mps.clamp(0.4, 3.0);
+    let total_len = polyline_length(waypoints).max(0.25);
+    let walk_s = (total_len / speed).clamp(1.0, 40.0);
+    let total_s = walk_s + 4.0;
+    let step_s = (total_s / 80.0).max(0.5);
+    let n_steps = ((total_s / step_s).ceil() as usize + 1).min(90);
+
+    let solver = RtiSolver::build(fp.room, fp.nodes.clone(), 30, 24, 0.14, 0.85, 0.22)?;
+    let base_rssi: Vec<f32> = solver
+        .links
+        .iter()
+        .map(|l| {
+            let fs = -44.0 - 20.0 * l.length_m.max(0.5).log10();
+            if l.crosses_wall {
+                fs - solver.room.partition_loss_db
+            } else {
+                fs
+            }
+        })
+        .collect();
+    let (radius_m, atten) = if lighter_profile {
+        (0.27_f32, 11.4_f32)
+    } else {
+        (0.34_f32, 14.0_f32)
+    };
+    let mut out =
+        String::from("# SeeFi synthetic custom walk-by RTI mesh\nts_ms,tx_id,rx_id,rssi_dbm\n");
+    for epoch in 0..5u64 {
+        let ts = epoch * 400;
+        let noise = solver.simulate_link_deltas(&[], 0.14, 0xA000 + epoch);
+        for (li, link) in solver.links.iter().enumerate() {
+            let a = solver.nodes[link.a].id;
+            let b = solver.nodes[link.b].id;
+            out.push_str(&format!("{ts},{a},{b},{:.2}\n", base_rssi[li] - noise[li]));
+        }
+    }
+    for i in 0..n_steps {
+        let t_s = (i as f32) * step_s;
+        let ms = 2_000 + (t_s * 1_000.0).round() as u64;
+        let targets = if t_s >= 2.0 && t_s <= 2.0 + walk_s {
+            let (x, y) = sample_polyline(waypoints, (t_s - 2.0) * speed);
+            vec![SyntheticScatterer {
+                x_m: x,
+                y_m: y,
+                radius_m,
+                attenuation_db_per_m: atten,
+                behind_wall: y > fp.room.partition_y_m,
+            }]
+        } else {
+            Vec::new()
+        };
+        let deltas = solver.simulate_link_deltas(&targets, 0.14, 0x51A1_0000 + ms);
+        for (li, link) in solver.links.iter().enumerate() {
+            let a = solver.nodes[link.a].id;
+            let b = solver.nodes[link.b].id;
+            out.push_str(&format!("{ms},{a},{b},{:.2}\n", base_rssi[li] - deltas[li]));
+        }
+    }
+    Ok(out)
 }
 
 /// Export Case 002 as a replayable RTI mesh CSV (`ts_ms,tx_id,rx_id,rssi_dbm`).
@@ -523,5 +741,65 @@ mod tests {
 
         let csv = generate_front_window_mesh_csv().unwrap();
         assert!(csv.lines().count() > 2000);
+
+        // Replay exported CSV through RtiMeshTracker and verify fast runner triggers before T+00:15
+        // and no spurious CoverageDegraded fires during startup calibration.
+        let fp = HomePreset::RanchHome.floorplan();
+        let solver = RtiSolver::build(fp.room, fp.nodes.clone(), 36, 30, 0.14, 0.85, 0.22).unwrap();
+        let total_links = solver.links.len();
+        let mut tracker = crate::rti_ingest::RtiMeshTracker::new(solver, 5, 2_500);
+        let mut frames = Vec::new();
+        let mut since = 0usize;
+        crate::rti_ingest::for_each_rti_packet(std::io::BufReader::new(csv.as_bytes()), |pkt| {
+            if tracker.push_packet(pkt).is_some() {
+                since += 1;
+                if tracker.is_calibrated()
+                    && since >= total_links.max(1)
+                    && let Some(r) = tracker.reconstruct_now(SourceKind::Replay)?
+                {
+                    frames.push(r);
+                    since = 0;
+                }
+            }
+            Ok(true)
+        })
+        .unwrap();
+        let tl = extract_activity_timeline(&fp, &frames, total_links);
+        assert!(
+            tl.events.iter().all(
+                |e| !matches!(e, ActivityEvent::CoverageDegraded { ts_ms, .. } if *ts_ms < 34_000)
+            ),
+            "unexpected early CoverageDegraded: {:?}",
+            tl.events
+        );
+        assert!(
+            tl.events.iter().any(|e| match e {
+                ActivityEvent::ZoneEntered { ts_ms, zone, .. } => {
+                    *ts_ms <= 16_000
+                        && (zone == "Living Room" || zone == "Hallway" || zone == "Front Window")
+                }
+                ActivityEvent::ZoneCrossed {
+                    end_ms, to_zone, ..
+                } => {
+                    *end_ms <= 16_000 && (to_zone == "Hallway" || to_zone == "Front Window")
+                }
+                _ => false,
+            }),
+            "expected fast runner detection by 16 s, got: {:?}",
+            tl.events
+        );
+
+        let busy = generate_busy_evening_scenario().unwrap();
+        assert!(busy.frames.len() >= 35);
+        assert!(!busy.activity.events.is_empty());
+
+        let custom =
+            simulate_custom_walkby(&fp, &[(-2.5, -1.5), (0.0, 0.2), (1.0, 2.0)], 1.4, true)
+                .unwrap();
+        assert!(custom.frames.len() >= 10);
+        let custom_csv =
+            export_custom_walkby_csv(&fp, &[(-2.5, -1.5), (0.0, 0.2), (1.0, 2.0)], 1.4, true)
+                .unwrap();
+        assert!(custom_csv.contains("ts_ms,tx_id,rx_id,rssi_dbm"));
     }
 }

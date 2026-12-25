@@ -651,6 +651,8 @@ impl HomeSession {
                 total_links: self.total_links,
                 transparent_room_bg: self.transparent_bg,
                 selected_node_id: self.selected_node_id,
+                show_links: true,
+                show_all_trails: false,
             },
         )
     }

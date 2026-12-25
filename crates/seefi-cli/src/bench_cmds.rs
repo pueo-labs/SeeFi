@@ -34,6 +34,7 @@ use seefi_core::hackrf_bench::{measure_cw, measure_disconnect, measure_linearity
 use seefi_core::home_map::{
     HomeMapRenderConfig, HomePreset, activity_events_to_json, extract_activity_timeline,
     format_activity_log, home_floorplan_to_json, parse_home_floorplan_json, render_home_map,
+    render_home_summary_png,
 };
 use seefi_core::home_test::{
     HomeTestSeal, create_seal, parse_and_validate_receipt, score_sealed_frames,
@@ -1583,7 +1584,7 @@ pub fn cmd_room_demo(args: &[String]) -> CmdResult {
     Ok(())
 }
 
-/// `room-replay <MESH_CSV> [--room <JSON>] [--out <PNG>] [--json]`
+/// `room-replay <MESH_CSV> [--room <JSON>] [--out <PNG>] [--at-s <SEC>] [--apng <FILE>] [--json]`
 pub fn cmd_room_replay(args: &[String]) -> CmdResult {
     let mesh_path = positionals(args)
         .first()
@@ -1628,28 +1629,94 @@ pub fn cmd_room_replay(args: &[String]) -> CmdResult {
         print!("{}", format_activity_log(&activity));
     }
     if let Some(out) = parse_flag_value(args, "--out") {
-        let last = frames.last();
-        let fb = render_home_map(
-            &fp,
-            HomeMapRenderConfig {
-                width: 1200,
-                height: 800,
-                palette: seefi_core::palette::PaletteKind::RadioLight,
-                source: SourceKind::Replay,
-                at_ms: last.and_then(|r| r.log_ts_ms),
-                recon: last,
-                coverage: None,
-                tracks: &activity.tracks,
-                offline_node_ids: &[],
+        let png = if let Some(at_s_str) = parse_flag_value(args, "--at-s") {
+            let at_s: f64 = at_s_str
+                .parse()
+                .map_err(|_| format!("invalid --at-s value '{at_s_str}'"))?;
+            let target_ms = (at_s.max(0.0) * 1_000.0).round() as u64;
+            let chosen = frames
+                .iter()
+                .min_by_key(|f| f.log_ts_ms.unwrap_or(0).abs_diff(target_ms));
+            render_home_map(
+                &fp,
+                HomeMapRenderConfig {
+                    width: 1200,
+                    height: 800,
+                    palette: seefi_core::palette::PaletteKind::RadioLight,
+                    source: SourceKind::Replay,
+                    at_ms: chosen.and_then(|r| r.log_ts_ms),
+                    recon: chosen,
+                    coverage: None,
+                    tracks: &activity.tracks,
+                    offline_node_ids: &[],
+                    total_links,
+                    transparent_room_bg: false,
+                    selected_node_id: None,
+                    show_links: true,
+                    show_all_trails: false,
+                },
+            )
+            .map_err(text)?
+            .to_png_bytes()
+        } else {
+            render_home_summary_png(
+                &fp,
+                &frames,
+                &activity,
                 total_links,
-                transparent_room_bg: false,
-                selected_node_id: None,
-            },
-        )
-        .map_err(text)?;
+                1280,
+                720,
+                seefi_core::palette::PaletteKind::RadioLight,
+                SourceKind::Replay,
+            )
+            .map_err(text)?
+        };
         create_parent(Path::new(out))?;
-        fs::write(out, fb.to_png_bytes()).map_err(text)?;
-        println!("wrote {out} ({} frame(s) replayed)", frames.len());
+        fs::write(out, &png).map_err(|e| format!("failed to write {out}: {e}"))?;
+        println!(
+            "wrote {out} ({} bytes, {} frame(s))",
+            png.len(),
+            frames.len()
+        );
+    }
+    if let Some(apng_out) = parse_flag_value(args, "--apng") {
+        if frames.is_empty() {
+            return Err("no calibrated frames available to encode APNG".to_owned());
+        }
+        let max_frames = 48usize;
+        let stride = frames.len().div_ceil(max_frames).max(1);
+        let mut apng_frames = Vec::new();
+        for f in frames.iter().step_by(stride).take(max_frames) {
+            let fb = render_home_map(
+                &fp,
+                HomeMapRenderConfig {
+                    width: 960,
+                    height: 580,
+                    palette: seefi_core::palette::PaletteKind::RadioLight,
+                    source: SourceKind::Replay,
+                    at_ms: f.log_ts_ms,
+                    recon: Some(f),
+                    coverage: None,
+                    tracks: &activity.tracks,
+                    offline_node_ids: &[],
+                    total_links,
+                    transparent_room_bg: false,
+                    selected_node_id: None,
+                    show_links: true,
+                    show_all_trails: false,
+                },
+            )
+            .map_err(text)?;
+            apng_frames.push((fb, 250u16));
+        }
+        let apng = encode_apng(&apng_frames).map_err(text)?;
+        create_parent(Path::new(apng_out))?;
+        fs::write(apng_out, &apng).map_err(|e| format!("failed to write {apng_out}: {e}"))?;
+        println!(
+            "wrote animated APNG {apng_out} ({} bytes, {} frames)",
+            apng.len(),
+            apng_frames.len()
+        );
     }
     Ok(())
 }
@@ -1700,10 +1767,78 @@ pub fn run_verify_home() -> CmdResult {
     )
     .map_err(text)?;
     let _ = parse_and_validate_receipt(&receipt.to_json()).map_err(text)?;
+    let summary = render_home_summary_png(
+        &case.scenario.floorplan,
+        &case.scenario.frames,
+        &case.scenario.activity,
+        case.scenario.total_links,
+        1200,
+        720,
+        seefi_core::palette::PaletteKind::RadioLight,
+        SourceKind::Synthetic,
+    )
+    .map_err(text)?;
+    if summary.len() < 8 || &summary[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("home summary PNG failed header check".to_owned());
+    }
+    let apng_sample = encode_apng(&[
+        (
+            render_home_map(
+                &case.scenario.floorplan,
+                HomeMapRenderConfig {
+                    width: 640,
+                    height: 400,
+                    palette: seefi_core::palette::PaletteKind::RadioLight,
+                    source: SourceKind::Synthetic,
+                    at_ms: case.scenario.frames[0].log_ts_ms,
+                    recon: Some(&case.scenario.frames[0]),
+                    coverage: None,
+                    tracks: &case.scenario.activity.tracks,
+                    offline_node_ids: &[],
+                    total_links: case.scenario.total_links,
+                    transparent_room_bg: false,
+                    selected_node_id: None,
+                    show_links: true,
+                    show_all_trails: false,
+                },
+            )
+            .map_err(text)?,
+            250,
+        ),
+        (
+            render_home_map(
+                &case.scenario.floorplan,
+                HomeMapRenderConfig {
+                    width: 640,
+                    height: 400,
+                    palette: seefi_core::palette::PaletteKind::RadioLight,
+                    source: SourceKind::Synthetic,
+                    at_ms: case.scenario.frames[15].log_ts_ms,
+                    recon: Some(&case.scenario.frames[15]),
+                    coverage: None,
+                    tracks: &case.scenario.activity.tracks,
+                    offline_node_ids: &[],
+                    total_links: case.scenario.total_links,
+                    transparent_room_bg: false,
+                    selected_node_id: None,
+                    show_links: true,
+                    show_all_trails: false,
+                },
+            )
+            .map_err(text)?,
+            250,
+        ),
+    ])
+    .map_err(text)?;
+    if !apng_sample.windows(4).any(|w| w == b"acTL") {
+        return Err("home APNG missing acTL chunk".to_owned());
+    }
     println!(
-        "PASS: Home Floorplan Studio verified (case002_frames={}, events={}, wifi_24_pick=ch{}, espectre_v8=OK, home_test_receipt=OK)",
+        "PASS: Home Floorplan Studio verified (case002_frames={}, events={}, summary_bytes={}, apng_bytes={}, wifi_24_pick=ch{}, espectre_v8=OK, home_test_receipt=OK)",
         case.scenario.frames.len(),
         case.scenario.activity.events.len(),
+        summary.len(),
+        apng_sample.len(),
         wifi.best_24_channel
     );
     Ok(())
