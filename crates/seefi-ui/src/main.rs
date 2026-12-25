@@ -23,6 +23,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,11 +58,12 @@ use seefi_core::scene_radar::{Radar3DConfig, render_radar_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_rti_3d};
 use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d_with};
 use seefi_core::sha256::sha256_hex;
-use seefi_core::spectrum::{SpectrumTimeline, TimelineEntry};
+use seefi_core::spectrum::{GapReason, SpectrumTimeline, TimelineEntry};
 use seefi_core::summary::WindowSummary;
 use seefi_core::units::{CalibrationState, FrequencyRange, Hz};
 use seefi_core::wifi_scan::{
-    WifiBand, WifiScanObservation, scan_live_os_wifi, wifi_snapshots_to_timeline,
+    WIFI_SCAN_HONEST_NOTE, WifiBand, WifiScanEvent, scan_live_os_wifi_checked,
+    wifi_events_to_timeline,
 };
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
@@ -70,6 +72,19 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
+
+/// Messages delivered from the background `--live-rti` reader thread.
+enum RtiFeedMsg {
+    Frame(RtiReconstruction),
+    Ended,
+}
+
+/// Compute how long to wait between consecutive replayed mesh frames at `speed_x`.
+fn replay_wait_ms(prev_ms: u64, cur_ms: u64, speed_x: u32) -> u64 {
+    let delta = cur_ms.saturating_sub(prev_ms);
+    let speed = u64::from(speed_x.max(1));
+    (delta / speed).min(60_000)
+}
 
 /// A mesh that delivers no picture for this long is reported as silent.
 const RTI_SILENCE: Duration = Duration::from_secs(5);
@@ -213,11 +228,15 @@ struct InstrumentApp {
     rti_solver: Option<RtiSolver>,
     /// Where the mesh packets come from: a device is `Live`, an ordinary file is `Replay`.
     live_rti: Option<SourceKind>,
-    live_rti_rx: Option<Receiver<RtiReconstruction>>,
+    live_rti_rx: Option<Receiver<RtiFeedMsg>>,
     live_rti_recon: Option<(Instant, RtiReconstruction)>,
-    live_wifi_rx: Option<Receiver<Vec<WifiScanObservation>>>,
+    live_rti_ended: bool,
+    rti_replay_paused: Arc<AtomicBool>,
+    rti_replay_speed: Arc<AtomicU32>,
+    rti_replay_stop: Arc<AtomicBool>,
+    live_wifi_rx: Option<Receiver<WifiScanEvent>>,
     live_wifi_band: WifiBand,
-    live_wifi_history: Vec<Vec<WifiScanObservation>>,
+    live_wifi_events: Vec<WifiScanEvent>,
     live_wifi_seq: u64,
     last_surface_size: (u32, u32),
     fresnel_model: FresnelLinkModel,
@@ -290,9 +309,13 @@ impl InstrumentApp {
             live_rti: None,
             live_rti_rx: None,
             live_rti_recon: None,
+            live_rti_ended: false,
+            rti_replay_paused: Arc::new(AtomicBool::new(false)),
+            rti_replay_speed: Arc::new(AtomicU32::new(1)),
+            rti_replay_stop: Arc::new(AtomicBool::new(false)),
             live_wifi_rx: None,
             live_wifi_band: WifiBand::Band24Ghz,
-            live_wifi_history: Vec::new(),
+            live_wifi_events: Vec::new(),
             live_wifi_seq: 0,
             last_surface_size: (0, 0),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
@@ -352,9 +375,13 @@ impl InstrumentApp {
             live_rti: None,
             live_rti_rx: None,
             live_rti_recon: None,
+            live_rti_ended: false,
+            rti_replay_paused: Arc::new(AtomicBool::new(false)),
+            rti_replay_speed: Arc::new(AtomicU32::new(1)),
+            rti_replay_stop: Arc::new(AtomicBool::new(false)),
             live_wifi_rx: None,
             live_wifi_band: WifiBand::Band24Ghz,
-            live_wifi_history: Vec::new(),
+            live_wifi_events: Vec::new(),
             live_wifi_seq: 0,
             last_surface_size: (0, 0),
             fresnel_model: FresnelLinkModel::canonical_2437mhz(),
@@ -395,8 +422,13 @@ impl InstrumentApp {
         let Some(win) = self.window.as_ref() else {
             return;
         };
+        let mode_note = if self.live_wifi_rx.is_some() {
+            " · SCAN LIST (APPROX, NOT A SPECTRUM)"
+        } else {
+            ""
+        };
         win.set_title(&format!(
-            "SeeFi {} — {} · {} [{}]",
+            "SeeFi {} — {} · {} [{}]{mode_note}",
             env!("CARGO_PKG_VERSION"),
             self.mode.label(),
             self.live_rti
@@ -507,24 +539,51 @@ impl InstrumentApp {
     fn poll_live_events(&mut self) -> bool {
         let mut changed = false;
 
-        // 1. Poll live zero-hardware OS Wi-Fi scanner snapshots
+        // 1. Poll live zero-hardware OS Wi-Fi scanner events (measured timestamps + gaps)
         if let Some(rx) = self.live_wifi_rx.as_ref() {
-            while let Ok(obs) = rx.try_recv() {
+            while let Ok(ev) = rx.try_recv() {
                 self.live_wifi_seq = self.live_wifi_seq.saturating_add(1);
-                self.live_wifi_history.push(obs);
-                if self.live_wifi_history.len() > 80 {
-                    let drop_n = self.live_wifi_history.len() - 80;
-                    self.live_wifi_history.drain(0..drop_n);
+                let ev_end_ms = match &ev {
+                    WifiScanEvent::Snapshot { captured_ms, .. } => *captured_ms,
+                    WifiScanEvent::Gap { end_ms, .. } => *end_ms,
+                };
+                self.live_wifi_events.push(ev);
+                // Keep at most 80 snapshots while preserving every remaining event's original timestamp.
+                let snap_count = self
+                    .live_wifi_events
+                    .iter()
+                    .filter(|e| matches!(e, WifiScanEvent::Snapshot { .. }))
+                    .count();
+                if snap_count > 80 {
+                    let mut to_drop = snap_count - 80;
+                    let mut cut = 0usize;
+                    for (i, e) in self.live_wifi_events.iter().enumerate() {
+                        if matches!(e, WifiScanEvent::Snapshot { .. }) {
+                            to_drop -= 1;
+                            if to_drop == 0 {
+                                cut = i + 1;
+                                break;
+                            }
+                        }
+                    }
+                    if cut > 0 {
+                        self.live_wifi_events.drain(0..cut);
+                    }
                 }
-                if let Ok(tl) = wifi_snapshots_to_timeline(
+                if let Ok(tl) = wifi_events_to_timeline(
                     SourceKind::Live,
                     self.live_wifi_band,
-                    &self.live_wifi_history,
-                    1_500,
+                    &self.live_wifi_events,
                 ) {
                     self.timeline = tl;
                     self.cached_summary = None;
-                    self.max_t_ms = (self.live_wifi_history.len() as u64) * 1_500 + 100;
+                    if let Some(first_ms) = self.live_wifi_events.first().map(|e| match e {
+                        WifiScanEvent::Snapshot { captured_ms, .. } => *captured_ms,
+                        WifiScanEvent::Gap { start_ms, .. } => *start_ms,
+                    }) {
+                        self.min_t_ms = first_ms;
+                    }
+                    self.max_t_ms = self.max_t_ms.max(ev_end_ms);
                     if !self.frozen {
                         self.playhead_ms = self.max_t_ms;
                     }
@@ -533,11 +592,25 @@ impl InstrumentApp {
             }
         }
 
-        // 2. Poll live multi-node ESP32 RTI mesh frames
+        // 2. Poll live/replayed multi-node ESP32 RTI mesh frames
         if let Some(rx) = self.live_rti_rx.as_ref() {
-            while let Ok(recon) = rx.try_recv() {
-                self.live_rti_recon = Some((Instant::now(), recon));
-                changed = true;
+            let mut ended = false;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    RtiFeedMsg::Frame(recon) => {
+                        self.live_rti_recon = Some((Instant::now(), recon));
+                        changed = true;
+                    }
+                    RtiFeedMsg::Ended => {
+                        self.live_rti_ended = true;
+                        ended = true;
+                        changed = true;
+                    }
+                }
+            }
+            if ended {
+                self.live_rti_rx = None;
+                self.show_toast("REPLAY ENDED");
             }
             // Never keep showing people as live after the mesh goes quiet.
             if self.live_rti == Some(SourceKind::Live)
@@ -862,6 +935,54 @@ impl InstrumentApp {
         };
         // Overlay interactive clickable 7-mode dock, fading HUD toast & universal ? help modal
         self.dock_rects = draw_mode_dock(&mut fb, self.mode.index(), self.config.palette);
+        if self.mode == ViewMode::Rti3D && self.live_rti == Some(SourceKind::Replay) {
+            let speed = self.rti_replay_speed.load(Ordering::Relaxed);
+            let ts_label = self
+                .live_rti_recon
+                .as_ref()
+                .and_then(|(_, r)| r.log_ts_ms)
+                .map_or_else(
+                    || "T+--:--.-".to_owned(),
+                    |ms| {
+                        format!(
+                            "T+{:02}:{:02}.{}",
+                            ms / 60_000,
+                            (ms % 60_000) / 1_000,
+                            (ms % 1_000) / 100
+                        )
+                    },
+                );
+            let state = if self.live_rti_ended {
+                "REPLAY ENDED"
+            } else if self.frozen {
+                "PAUSED"
+            } else {
+                "REPLAYING"
+            };
+            let pill = format!("{state} · {ts_label} · {speed}x ([X] speed, Space pause)");
+            let pw = ((pill.len() as i32) * 7 + 22).min(fb.width as i32 - 32);
+            let px = 16;
+            let py = 46;
+            fb.fill_rounded_rect_aa(
+                px,
+                py,
+                pw,
+                22,
+                4.0,
+                seefi_core::palette::Rgb8::new(0x0B, 0x11, 0x1A),
+                0.86,
+                Some((seefi_core::palette::tokens::AMBER_ACCENT, 0.72)),
+            );
+            fb.draw_text_aa(
+                (px + 10) as f32,
+                (py + 6) as f32,
+                &pill,
+                9.2,
+                1.08,
+                seefi_core::palette::tokens::TEXT_PRIMARY,
+                0.96,
+            );
+        }
         if let Some((msg, since)) = self.toast.as_ref() {
             let age = since.elapsed().as_secs_f32();
             if age < 2.2 {
@@ -1108,6 +1229,7 @@ impl ApplicationHandler for InstrumentApp {
                 match event.logical_key {
                     Key::Named(NamedKey::Space) => {
                         self.frozen = !self.frozen;
+                        self.rti_replay_paused.store(self.frozen, Ordering::Relaxed);
                         self.last_tick = Instant::now();
                     }
                     Key::Named(NamedKey::Escape) => {
@@ -1208,20 +1330,34 @@ impl ApplicationHandler for InstrumentApp {
                                     WifiBand::Band5Ghz => WifiBand::Band6Ghz,
                                     WifiBand::Band6Ghz => WifiBand::Band24Ghz,
                                 };
-                                if let Ok(tl) = wifi_snapshots_to_timeline(
+                                if let Ok(tl) = wifi_events_to_timeline(
                                     SourceKind::Live,
                                     self.live_wifi_band,
-                                    &self.live_wifi_history,
-                                    1_500,
+                                    &self.live_wifi_events,
                                 ) {
                                     self.timeline = tl;
                                     self.cached_summary = None;
                                     self.config.freq_view = None;
                                 }
                                 self.show_toast(format!(
-                                    "LIVE WI-FI BAND: {}",
+                                    "SCAN LIST BAND: {} (APPROX, NOT A SPECTRUM)",
                                     self.live_wifi_band.label()
                                 ));
+                            } else {
+                                needs_redraw = false;
+                            }
+                        }
+                        "x" | "X" => {
+                            if self.live_rti == Some(SourceKind::Replay) {
+                                let cur = self.rti_replay_speed.load(Ordering::Relaxed);
+                                let next = match cur {
+                                    1 => 2,
+                                    2 => 5,
+                                    5 => 10,
+                                    _ => 1,
+                                };
+                                self.rti_replay_speed.store(next, Ordering::Relaxed);
+                                self.show_toast(format!("RTI REPLAY SPEED: {next}x"));
                             } else {
                                 needs_redraw = false;
                             }
@@ -1581,34 +1717,99 @@ fn main() -> ExitCode {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0x5EEF_1234, |d| d.as_nanos() as u64);
 
-            let initial_obs = match scan_live_os_wifi(salt, false) {
-                Ok((_, obs)) => obs,
-                Err(err) => {
-                    eprintln!("warning: initial OS Wi-Fi scan unavailable ({err}); starting empty");
-                    Vec::new()
-                }
-            };
-            let history = vec![initial_obs];
-            let tl = match wifi_snapshots_to_timeline(SourceKind::Live, band, &history, 1_500) {
+            let t0 = Instant::now();
+            let (initial_events, init_fp, init_last_seen) =
+                match scan_live_os_wifi_checked(salt, false, None, None) {
+                    Ok(res) => {
+                        let ms = t0.elapsed().as_millis() as u64;
+                        (
+                            vec![WifiScanEvent::Snapshot {
+                                captured_ms: ms,
+                                observations: res.observations,
+                            }],
+                            Some(res.fingerprint),
+                            res.nm_last_seen_s,
+                        )
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "warning: initial OS Wi-Fi scan unavailable ({err}); starting with gap"
+                        );
+                        let ms = (t0.elapsed().as_millis() as u64).max(100);
+                        (
+                            vec![WifiScanEvent::Gap {
+                                start_ms: 0,
+                                end_ms: ms,
+                                reason: GapReason::DeviceDisconnect,
+                            }],
+                            None,
+                            None,
+                        )
+                    }
+                };
+            let tl = match wifi_events_to_timeline(SourceKind::Live, band, &initial_events) {
                 Ok(t) => t,
                 Err(err) => {
                     eprintln!("error building live Wi-Fi timeline: {err}");
                     return ExitCode::FAILURE;
                 }
             };
+            let init_end_ms = initial_events.first().map_or(0, |e| match e {
+                WifiScanEvent::Snapshot { captured_ms, .. } => *captured_ms,
+                WifiScanEvent::Gap { end_ms, .. } => *end_ms,
+            });
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
+                let mut prev_fp = init_fp;
+                let mut prev_last_seen = init_last_seen;
+                let mut last_event_end_ms = init_end_ms;
                 loop {
                     thread::sleep(Duration::from_millis(1_800));
-                    match scan_live_os_wifi(salt, false) {
-                        Ok((_, obs)) => {
-                            if tx.send(obs).is_err() {
-                                break;
+                    let captured_ms =
+                        (t0.elapsed().as_millis() as u64).max(last_event_end_ms.saturating_add(1));
+                    let event = match scan_live_os_wifi_checked(
+                        salt,
+                        false,
+                        prev_fp.as_deref(),
+                        prev_last_seen,
+                    ) {
+                        Ok(res) if res.is_fresh => {
+                            prev_fp = Some(res.fingerprint);
+                            prev_last_seen = res.nm_last_seen_s;
+                            last_event_end_ms = captured_ms;
+                            WifiScanEvent::Snapshot {
+                                captured_ms,
+                                observations: res.observations,
+                            }
+                        }
+                        Ok(res) => {
+                            prev_fp = Some(res.fingerprint);
+                            if res.nm_last_seen_s.is_some() {
+                                prev_last_seen = res.nm_last_seen_s;
+                            }
+                            let start_ms = last_event_end_ms.saturating_add(1);
+                            let end_ms = captured_ms.max(start_ms.saturating_add(1));
+                            last_event_end_ms = end_ms;
+                            WifiScanEvent::Gap {
+                                start_ms,
+                                end_ms,
+                                reason: GapReason::StalledStream,
                             }
                         }
                         Err(err) => {
                             eprintln!("warning: live OS Wi-Fi scan error: {err}");
+                            let start_ms = last_event_end_ms.saturating_add(1);
+                            let end_ms = captured_ms.max(start_ms.saturating_add(1));
+                            last_event_end_ms = end_ms;
+                            WifiScanEvent::Gap {
+                                start_ms,
+                                end_ms,
+                                reason: GapReason::DeviceDisconnect,
+                            }
                         }
+                    };
+                    if tx.send(event).is_err() {
+                        break;
                     }
                 }
             });
@@ -1622,8 +1823,9 @@ fn main() -> ExitCode {
             };
             app.live_wifi_rx = Some(rx);
             app.live_wifi_band = band;
-            app.live_wifi_history = history;
+            app.live_wifi_events = initial_events;
             app.config.scale.locked = false;
+            app.show_toast(format!("LIVE {WIFI_SCAN_HONEST_NOTE}"));
 
             let Ok(event_loop) = EventLoop::new() else {
                 eprintln!("error: unable to create native window event loop");
@@ -1693,20 +1895,63 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel::<RtiFeedMsg>(4);
+            let replay_paused = Arc::new(AtomicBool::new(false));
+            let replay_speed = Arc::new(AtomicU32::new(1));
+            let replay_stop = Arc::new(AtomicBool::new(false));
+            let bg_paused = replay_paused.clone();
+            let bg_speed = replay_speed.clone();
+            let bg_stop = replay_stop.clone();
             let bg_solver = solver.clone();
             thread::spawn(move || {
                 let mut tracker = RtiMeshTracker::new(bg_solver, 5, 2500);
                 let total_links = tracker.solver.links.len().max(1);
                 let mut counter = 0usize;
+                let mut prev_log_ts_ms: Option<u64> = None;
+                let pace_and_send = |recon: RtiReconstruction, prev_ts: &mut Option<u64>| -> bool {
+                    if bg_stop.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if source == SourceKind::Replay
+                        && let Some(cur_ms) = recon.log_ts_ms
+                    {
+                        if let Some(prev_ms) = *prev_ts {
+                            let mut remaining_ms =
+                                replay_wait_ms(prev_ms, cur_ms, bg_speed.load(Ordering::Relaxed));
+                            while remaining_ms > 0 {
+                                if bg_stop.load(Ordering::Relaxed) {
+                                    return false;
+                                }
+                                if bg_paused.load(Ordering::Relaxed) {
+                                    thread::sleep(Duration::from_millis(20));
+                                    continue;
+                                }
+                                let slice = remaining_ms.min(20);
+                                thread::sleep(Duration::from_millis(slice));
+                                remaining_ms -= slice;
+                                // Recompute remaining only if user bumped speed much higher.
+                                let max_now = replay_wait_ms(
+                                    prev_ms,
+                                    cur_ms,
+                                    bg_speed.load(Ordering::Relaxed),
+                                );
+                                remaining_ms = remaining_ms.min(max_now);
+                            }
+                        }
+                        *prev_ts = Some(cur_ms);
+                    }
+                    tx.send(RtiFeedMsg::Frame(recon)).is_ok()
+                };
                 let push = |pkt| {
+                    if bg_stop.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
                     if tracker.push_packet(pkt).is_some() {
                         counter += 1;
                         if tracker.is_calibrated() && counter >= total_links {
                             counter = 0;
                             if let Some(recon) = tracker.reconstruct_now(source)? {
-                                // The window is gone when nobody receives.
-                                return Ok(tx.send(recon).is_ok());
+                                return Ok(pace_and_send(recon, &mut prev_log_ts_ms));
                             }
                         }
                     }
@@ -1719,11 +1964,13 @@ fn main() -> ExitCode {
                 if let Err(e) = read {
                     eprintln!("error reading the mesh stream: {e}");
                 }
-                if tracker.is_calibrated()
+                if !bg_stop.load(Ordering::Relaxed)
+                    && tracker.is_calibrated()
                     && let Ok(Some(recon)) = tracker.reconstruct_now(source)
                 {
-                    let _ = tx.send(recon);
+                    let _ = pace_and_send(recon, &mut prev_log_ts_ms);
                 }
+                let _ = tx.send(RtiFeedMsg::Ended);
             });
 
             let mut app = match InstrumentApp::new_offline(tl, ViewMode::Rti3D) {
@@ -1736,6 +1983,9 @@ fn main() -> ExitCode {
             app.rti_solver = Some(solver);
             app.live_rti = Some(source);
             app.live_rti_rx = Some(rx);
+            app.rti_replay_paused = replay_paused;
+            app.rti_replay_speed = replay_speed;
+            app.rti_replay_stop = replay_stop;
 
             let Ok(event_loop) = EventLoop::new() else {
                 eprintln!("error: unable to create native window event loop");
@@ -1872,10 +2122,27 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+impl Drop for InstrumentApp {
+    fn drop(&mut self) {
+        self.rti_replay_stop.store(true, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{bench_2d, bench_3d_field_modes, bench_3d_wave_modes, check_headless_parity};
+    use super::{
+        bench_2d, bench_3d_field_modes, bench_3d_wave_modes, check_headless_parity, replay_wait_ms,
+    };
+
+    #[test]
+    fn replay_pacing_scales_by_speed_factor() {
+        assert_eq!(replay_wait_ms(1_000, 3_000, 1), 2_000);
+        assert_eq!(replay_wait_ms(1_000, 3_000, 2), 1_000);
+        assert_eq!(replay_wait_ms(1_000, 3_000, 5), 400);
+        assert_eq!(replay_wait_ms(3_000, 1_000, 1), 0);
+        assert_eq!(replay_wait_ms(0, 120_000, 1), 60_000);
+    }
 
     // Every part of `--bench`, as separate tests so they run in parallel.
     #[test]

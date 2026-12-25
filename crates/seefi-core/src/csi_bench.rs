@@ -17,6 +17,9 @@ use crate::csi_detectors::{BaselineKind, FrozenBaseline, calibrate_and_freeze};
 use crate::csi_eval::{BaselineAccumulator, BaselineEvalReport};
 use crate::csi_frame::{CsiFrame, CsiSession, CsiSessionLabel};
 use crate::error::CoreError;
+use crate::motion::{
+    DETECTOR_ID as MOTION_SHARE_ID, TRIGGER as MOTION_SHARE_TRIGGER, detect_motion,
+};
 use crate::provenance::SourceKind;
 use crate::sha256::{Sha256, bytes_to_hex, sha256_hex};
 use crate::units::{MonotonicNs, TimestampPair, TimestampProvenance};
@@ -309,21 +312,57 @@ pub fn read_csi_session(bytes: &[u8]) -> Result<RecordedCsiSession, CoreError> {
     })
 }
 
-/// Four Day-1 detectors plus the evidence of what they were calibrated on.
+/// Choice of primary detector named before the holdout is scored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryDetector {
+    /// One of the four Day-1 calibrated baselines (`b1`–`b4`).
+    Baseline(BaselineKind),
+    /// The calibration-free motion-share detector shipped by `seefi watch-motion`.
+    MotionShare,
+}
+
+impl PrimaryDetector {
+    /// Human-readable comma-separated list of all valid `--primary` identifiers.
+    pub const ALL_IDS_HELP: &str =
+        "b7-motion-share, b1-espectre-mvs, b2-rmt-eigen, b3-widetect-acf, b4-cusum-glrt";
+
+    /// Stable identifier written into `.seefi-freeze` and reports.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Baseline(k) => k.id(),
+            Self::MotionShare => MOTION_SHARE_ID,
+        }
+    }
+
+    /// Parse a `--primary` detector identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        if id == MOTION_SHARE_ID {
+            Some(Self::MotionShare)
+        } else {
+            BaselineKind::from_id(id).map(Self::Baseline)
+        }
+    }
+}
+
+/// Frozen detector specification plus the evidence of what it was calibrated on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsiFreeze {
-    /// Weakest provenance among the calibration sessions.
+    /// Weakest provenance among the calibration sessions (or `Live` when `b7` is frozen without sessions).
     pub source: SourceKind,
     /// When the detectors were frozen, in Unix seconds.
     pub created_unix_s: u64,
     /// Latest calibration capture time, if every session recorded one.
     pub last_capture_unix_s: Option<u64>,
-    /// Digests of the calibration sessions.
+    /// Digests of the calibration sessions (may be empty for `b7-motion-share`).
     pub day1_sha256: Vec<String>,
     /// The one detector the holdout can qualify. It is chosen before the holdout exists, because
-    /// picking the best of four afterwards would inflate the chance of a false pass.
-    pub primary: BaselineKind,
-    /// The frozen detectors, in canonical order.
+    /// picking the best afterwards would inflate the chance of a false pass.
+    pub primary: PrimaryDetector,
+    /// SeeFi version recorded at freeze time, if present.
+    pub seefi_version: Option<String>,
+    /// The frozen calibrated baseline detectors, in canonical order (empty for `b7`-only freezes).
     pub baselines: Vec<FrozenBaseline>,
 }
 
@@ -336,12 +375,40 @@ fn weaker(a: SourceKind, b: SourceKind) -> SourceKind {
     }
 }
 
-/// Calibrate all four detectors on Day-1 quiet sessions.
+/// Calibrate all four Day-1 baselines and freeze them with `primary` as the judged detector.
 pub fn freeze_baselines(
     day1: &[RecordedCsiSession],
     primary: BaselineKind,
     created_unix_s: u64,
 ) -> Result<CsiFreeze, CoreError> {
+    freeze_primary(day1, PrimaryDetector::Baseline(primary), created_unix_s)
+}
+
+/// Freeze `primary` (including calibration-free `b7-motion-share`).
+///
+/// For `PrimaryDetector::MotionShare`, `day1` may be empty because `b7` requires no calibration;
+/// when quiet sessions are supplied, `b1`–`b4` are also calibrated as exploratory comparators.
+pub fn freeze_primary(
+    day1: &[RecordedCsiSession],
+    primary: PrimaryDetector,
+    created_unix_s: u64,
+) -> Result<CsiFreeze, CoreError> {
+    if day1.is_empty() {
+        if primary != PrimaryDetector::MotionShare {
+            return Err(format_err(
+                "calibrated baselines b1-b4 require at least one quiet Day-1 session",
+            ));
+        }
+        return Ok(CsiFreeze {
+            source: SourceKind::Live,
+            created_unix_s,
+            last_capture_unix_s: Some(created_unix_s),
+            day1_sha256: Vec::new(),
+            primary,
+            seefi_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            baselines: Vec::new(),
+        });
+    }
     if let Some(bad) = day1.iter().find(|r| {
         !matches!(
             r.session.label,
@@ -377,6 +444,7 @@ pub fn freeze_baselines(
             .and_then(|v| v.into_iter().max()),
         day1_sha256: day1.iter().map(|r| r.sha256.clone()).collect(),
         primary,
+        seefi_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         baselines,
     })
 }
@@ -403,6 +471,9 @@ impl CsiFreeze {
         );
         let _ = writeln!(s, "day1_sha256={}", self.day1_sha256.join(","));
         let _ = writeln!(s, "primary={}", self.primary.id());
+        if let Some(ref ver) = self.seefi_version {
+            let _ = writeln!(s, "seefi_version={ver}");
+        }
         for b in &self.baselines {
             let selected: Vec<String> = b
                 .selected_subcarriers
@@ -462,37 +533,70 @@ impl CsiFreeze {
         };
         let created_unix_s = parse_num(&next("created_unix_s")?)?;
         let last: u64 = parse_num(&next("last_capture_unix_s")?)?;
-        let day1_sha256 = next("day1_sha256")?.split(',').map(str::to_owned).collect();
-        let primary = BaselineKind::from_id(&next("primary")?)
+        let day1_raw = next("day1_sha256")?;
+        let day1_sha256: Vec<String> = if day1_raw.is_empty() {
+            Vec::new()
+        } else {
+            day1_raw.split(',').map(str::to_owned).collect()
+        };
+        let primary = PrimaryDetector::from_id(&next("primary")?)
             .ok_or_else(|| format_err("freeze file: unknown primary detector"))?;
-        let mut baselines = Vec::with_capacity(BaselineKind::ALL.len());
-        for kind in BaselineKind::ALL {
-            if next("baseline")? != kind.id() {
-                return Err(format_err(format!("freeze file: expected {}", kind.id())));
+        let mut lines = lines.peekable();
+        let seefi_version = if let Some(peek) = lines.peek()
+            && let Some(ver) = peek.strip_prefix("seefi_version=")
+        {
+            let v = ver.to_owned();
+            let _ = lines.next();
+            Some(v)
+        } else {
+            None
+        };
+        let mut baselines = Vec::new();
+        if lines.peek().is_some() {
+            baselines.reserve(BaselineKind::ALL.len());
+            for kind in BaselineKind::ALL {
+                let b_val = lines
+                    .next()
+                    .and_then(|l| l.strip_prefix("baseline="))
+                    .ok_or_else(|| format_err("freeze file: expected 'baseline'"))?;
+                if b_val != kind.id() {
+                    return Err(format_err(format!("freeze file: expected {}", kind.id())));
+                }
+                let mut take_kv = |key: &str| -> Result<String, CoreError> {
+                    lines
+                        .next()
+                        .and_then(|l| l.strip_prefix(key)?.strip_prefix('='))
+                        .map(str::to_owned)
+                        .ok_or_else(|| format_err(format!("freeze file: expected '{key}'")))
+                };
+                let frames: Vec<usize> = parse_list(&take_kv("frames")?)?;
+                let selected_subcarriers: Vec<usize> = parse_list(&take_kv("selected")?)?;
+                let scalars = parse_hex_f64s(&take_kv("scalars")?)?;
+                let quiet_mean_profile = parse_hex_f64s(&take_kv("mean")?)?;
+                let quiet_std_profile = parse_hex_f64s(&take_kv("std")?)?;
+                let (&[window_frames, stride_frames], &[rate, gap, drift, threshold, kappa]) =
+                    (frames.as_slice(), scalars.as_slice())
+                else {
+                    return Err(format_err("freeze file: wrong parameter count"));
+                };
+                baselines.push(FrozenBaseline {
+                    kind,
+                    window_frames,
+                    stride_frames,
+                    min_packet_rate_hz: rate,
+                    max_gap_ms: gap,
+                    selected_subcarriers,
+                    quiet_mean_profile,
+                    quiet_std_profile,
+                    max_static_profile_drift: drift,
+                    threshold,
+                    cusum_kappa: kappa,
+                });
             }
-            let frames: Vec<usize> = parse_list(&next("frames")?)?;
-            let selected_subcarriers: Vec<usize> = parse_list(&next("selected")?)?;
-            let scalars = parse_hex_f64s(&next("scalars")?)?;
-            let quiet_mean_profile = parse_hex_f64s(&next("mean")?)?;
-            let quiet_std_profile = parse_hex_f64s(&next("std")?)?;
-            let (&[window_frames, stride_frames], &[rate, gap, drift, threshold, kappa]) =
-                (frames.as_slice(), scalars.as_slice())
-            else {
-                return Err(format_err("freeze file: wrong parameter count"));
-            };
-            baselines.push(FrozenBaseline {
-                kind,
-                window_frames,
-                stride_frames,
-                min_packet_rate_hz: rate,
-                max_gap_ms: gap,
-                selected_subcarriers,
-                quiet_mean_profile,
-                quiet_std_profile,
-                max_static_profile_drift: drift,
-                threshold,
-                cusum_kappa: kappa,
-            });
+        } else if primary != PrimaryDetector::MotionShare {
+            return Err(format_err(
+                "freeze file: calibrated primary detector requires baseline parameters",
+            ));
         }
         Ok(Self {
             source,
@@ -500,6 +604,7 @@ impl CsiFreeze {
             last_capture_unix_s: (last > 0).then_some(last),
             day1_sha256,
             primary,
+            seefi_version,
             baselines,
         })
     }
@@ -590,6 +695,8 @@ impl QualificationStatus {
 /// One detector's qualification result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BaselineQualification {
+    /// Stable detector identifier (`b7-motion-share` or `b1`–`b4`).
+    pub detector_id: &'static str,
     /// Full metrics.
     pub report: BaselineEvalReport,
     /// Gates that were tested and failed.
@@ -606,6 +713,8 @@ pub struct BaselineQualification {
 pub struct CsiQualifier {
     freeze: CsiFreeze,
     accumulators: Vec<BaselineAccumulator>,
+    motion_acc: Option<BaselineAccumulator>,
+    expected_subcarriers: Option<usize>,
     source: SourceKind,
     seen_sha256: Vec<String>,
     order_unverified: bool,
@@ -615,6 +724,22 @@ impl CsiQualifier {
     /// Begin a holdout evaluation.
     #[must_use]
     pub fn new(freeze: CsiFreeze) -> Self {
+        let motion_acc = (freeze.primary == PrimaryDetector::MotionShare).then(|| {
+            BaselineAccumulator::new(FrozenBaseline {
+                kind: BaselineKind::WiDetectAcf,
+                window_frames: 80,
+                stride_frames: 10,
+                min_packet_rate_hz: 0.0,
+                max_gap_ms: 0.0,
+                selected_subcarriers: Vec::new(),
+                quiet_mean_profile: Vec::new(),
+                quiet_std_profile: Vec::new(),
+                max_static_profile_drift: 0.0,
+                threshold: MOTION_SHARE_TRIGGER,
+                cusum_kappa: 0.0,
+            })
+        });
+        let expected_subcarriers = freeze.baselines.first().map(|b| b.quiet_mean_profile.len());
         Self {
             accumulators: freeze
                 .baselines
@@ -622,6 +747,8 @@ impl CsiQualifier {
                 .cloned()
                 .map(BaselineAccumulator::new)
                 .collect(),
+            motion_acc,
+            expected_subcarriers,
             source: freeze.source,
             seen_sha256: Vec::new(),
             order_unverified: freeze.last_capture_unix_s.is_none(),
@@ -644,16 +771,15 @@ impl CsiQualifier {
         if self.seen_sha256.contains(&rec.sha256) {
             return Err(format_err(format!("'{id}' is listed twice in the holdout")));
         }
-        let frozen_k = self
-            .freeze
-            .baselines
-            .first()
-            .map(|b| b.quiet_mean_profile.len());
         let k = rec.session.frames.first().map(|f| f.subcarriers().len());
-        if k != frozen_k {
-            return Err(format_err(format!(
-                "'{id}' has a different subcarrier count from the frozen detector"
-            )));
+        if let Some(frozen_k) = self.expected_subcarriers {
+            if k != Some(frozen_k) {
+                return Err(format_err(format!(
+                    "'{id}' has a different subcarrier count from the frozen detector"
+                )));
+            }
+        } else {
+            self.expected_subcarriers = k;
         }
         if rec.session.label.is_target_motion() != onset_ms.is_some() {
             return Err(format_err(format!(
@@ -680,6 +806,10 @@ impl CsiQualifier {
         self.seen_sha256.push(rec.sha256.clone());
         let mut session = rec.session.clone();
         session.motion_onset_ms = onset_ms;
+        if let Some(acc) = &mut self.motion_acc {
+            let verdicts = detect_motion(&session.frames);
+            acc.push_verdicts(&session, &verdicts);
+        }
         for acc in &mut self.accumulators {
             acc.push(&session);
         }
@@ -691,16 +821,35 @@ impl CsiQualifier {
     pub fn finish(self) -> Vec<BaselineQualification> {
         let (source, order_unverified) = (self.source, self.order_unverified);
         let primary = self.freeze.primary;
-        self.accumulators
-            .into_iter()
-            .map(|acc| judge(acc.finish(), primary, source, order_unverified))
-            .collect()
+        let mut out =
+            Vec::with_capacity(self.accumulators.len() + usize::from(self.motion_acc.is_some()));
+        if let Some(acc) = self.motion_acc {
+            out.push(judge(
+                MOTION_SHARE_ID,
+                acc.finish(),
+                primary,
+                source,
+                order_unverified,
+            ));
+        }
+        for acc in self.accumulators {
+            let report = acc.finish();
+            out.push(judge(
+                report.kind.id(),
+                report,
+                primary,
+                source,
+                order_unverified,
+            ));
+        }
+        out
     }
 }
 
 fn judge(
+    detector_id: &'static str,
     report: BaselineEvalReport,
-    primary: BaselineKind,
+    primary: PrimaryDetector,
     source: SourceKind,
     order_unverified: bool,
 ) -> BaselineQualification {
@@ -749,10 +898,10 @@ fn judge(
         }
     }
 
-    let primary = report.kind == primary;
+    let is_primary = detector_id == primary.id();
     let status = if source != SourceKind::Live {
         QualificationStatus::Rehearsal
-    } else if !primary {
+    } else if !is_primary {
         QualificationStatus::Exploratory
     } else if !failures.is_empty() {
         QualificationStatus::Failed
@@ -762,10 +911,11 @@ fn judge(
         QualificationStatus::Passed
     };
     BaselineQualification {
+        detector_id,
         report,
         failures,
         missing,
-        primary,
+        primary: is_primary,
         status,
     }
 }
@@ -780,7 +930,7 @@ pub fn format_qualification(results: &[BaselineQualification]) -> String {
         let _ = writeln!(
             out,
             "\n{}{}: {}",
-            r.kind.id(),
+            q.detector_id,
             if q.primary { " (primary)" } else { "" },
             q.status.as_label()
         );
@@ -925,11 +1075,79 @@ mod tests {
         report.h0_qualified_hours = 100.0;
         report.false_alarm_events = 1;
         report.far_ci_95 = crate::csi_eval::garwood_poisson_rate_ci95(1, 100.0);
-        let ok = judge(report.clone(), PRIMARY, SourceKind::Live, false);
+        let ok = judge(
+            PRIMARY.id(),
+            report.clone(),
+            PrimaryDetector::Baseline(PRIMARY),
+            SourceKind::Live,
+            false,
+        );
         assert!(ok.failures.is_empty(), "{:?}", ok.failures);
         report.h0_alarm_fraction = 0.5;
-        let stuck = judge(report, PRIMARY, SourceKind::Live, false);
+        let stuck = judge(
+            PRIMARY.id(),
+            report,
+            PrimaryDetector::Baseline(PRIMARY),
+            SourceKind::Live,
+            false,
+        );
         assert_eq!(stuck.status, QualificationStatus::Failed);
+    }
+
+    #[test]
+    fn b7_motion_share_can_freeze_without_day1_and_qualify_with_holdout_rules() {
+        let freeze = freeze_primary(&[], PrimaryDetector::MotionShare, DAY1).unwrap();
+        let reloaded = CsiFreeze::from_text(&freeze.to_text()).unwrap();
+        assert_eq!(reloaded, freeze);
+        assert!(reloaded.baselines.is_empty());
+        assert_eq!(reloaded.primary, PrimaryDetector::MotionShare);
+
+        // Holdout captured less than 12 h after freeze is refused.
+        let bank = generate_synthetic_csi_bank().unwrap();
+        let early = record(&bank.day2_holdout[0], SourceKind::Live, Some(DAY1 + 3_600));
+        let mut q = CsiQualifier::new(reloaded.clone());
+        assert!(q.push(&early, None).is_err());
+
+        // Holdout captured >= 12 h later is scored as primary.
+        for s in &bank.day2_holdout {
+            q.push(
+                &record(s, SourceKind::Live, Some(DAY1 + 90_000)),
+                s.motion_onset_ms,
+            )
+            .unwrap();
+        }
+        let results = q.finish();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].detector_id, MOTION_SHARE_ID);
+        assert!(results[0].primary);
+        assert!(format_qualification(&results).contains("b7-motion-share (primary)"));
+
+        // With Day-1 sessions supplied, b1-b4 are recorded as exploratory comparators.
+        let with_cal = freeze_primary(
+            &day1(SourceKind::Live),
+            PrimaryDetector::MotionShare,
+            DAY1 + 60,
+        )
+        .unwrap();
+        let reloaded_cal = CsiFreeze::from_text(&with_cal.to_text()).unwrap();
+        assert_eq!(reloaded_cal.baselines.len(), 4);
+        let mut q2 = CsiQualifier::new(reloaded_cal);
+        for s in &bank.day2_holdout {
+            q2.push(
+                &record(s, SourceKind::Live, Some(DAY1 + 90_000)),
+                s.motion_onset_ms,
+            )
+            .unwrap();
+        }
+        let r2 = q2.finish();
+        assert_eq!(r2.len(), 5);
+        assert_eq!(r2[0].detector_id, MOTION_SHARE_ID);
+        assert!(r2[0].primary);
+        assert!(
+            r2[1..]
+                .iter()
+                .all(|x| !x.primary && x.status == QualificationStatus::Exploratory)
+        );
     }
 
     #[test]

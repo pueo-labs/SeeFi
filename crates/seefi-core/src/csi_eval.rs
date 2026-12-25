@@ -204,9 +204,14 @@ impl BaselineAccumulator {
         }
     }
 
-    /// Score one complete holdout session.
+    /// Score one complete holdout session using the frozen detector.
     pub fn push(&mut self, sess: &CsiSession) {
         let verdicts = score_session(&self.frozen, sess);
+        self.push_verdicts(sess, &verdicts);
+    }
+
+    /// Score one complete holdout session using pre-computed verdicts (e.g. `b7-motion-share`).
+    pub fn push_verdicts(&mut self, sess: &CsiSession, verdicts: &[WindowVerdict]) {
         let mut change_w = 0usize;
         let mut abstain_w = 0usize;
         let mut scores = Vec::new();
@@ -218,7 +223,7 @@ impl BaselineAccumulator {
         let mut in_alarm = false;
         let mut session_events: u64 = 0;
 
-        for wv in &verdicts {
+        for wv in verdicts {
             self.total_windows += 1;
             match wv.verdict {
                 MotionVerdict::ChangeDetected { score, .. } => {
@@ -275,8 +280,8 @@ impl BaselineAccumulator {
             | CsiSessionLabel::QuietStaticObject
             | CsiSessionLabel::NegativeControlAgcJump
             | CsiSessionLabel::NegativeControlFan => {
-                self.h0_qualified_ms += coverage_ms(&verdicts, |v| !v.is_unavailable());
-                self.h0_alarm_ms += coverage_ms(&verdicts, |v| {
+                self.h0_qualified_ms += coverage_ms(verdicts, |v| !v.is_unavailable());
+                self.h0_alarm_ms += coverage_ms(verdicts, |v| {
                     matches!(v, MotionVerdict::ChangeDetected { .. })
                 });
                 self.false_alarm_events += session_events;

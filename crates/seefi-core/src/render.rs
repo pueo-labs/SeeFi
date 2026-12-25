@@ -243,7 +243,8 @@ impl FrameBuffer {
 
     /// Anti-aliased SDF rounded rectangle with optional translucent fill and 1px hairline border.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fill_rounded_rect_aa(
+    /// Draw a solid rounded rectangle with optional 1px anti-aliased border and alpha blend.
+    pub fn fill_rounded_rect_aa(
         &mut self,
         x: i32,
         y: i32,
@@ -458,7 +459,8 @@ impl FrameBuffer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_text_aa(
+    /// Draw anti-aliased SDF vector text into the framebuffer.
+    pub fn draw_text_aa(
         &mut self,
         x: f32,
         y: f32,

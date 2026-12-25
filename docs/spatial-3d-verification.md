@@ -26,7 +26,7 @@ Or explore all **seven 2D + 3D modes** interactively with the clickable bottom d
 seefi-ui                    # Keys 1-7 or bottom dock switch 2D/3D modes
 seefi-ui --mode radar       # Launch directly into Mode 7 Passive Bistatic Radar ([C]/[F] interactive)
 seefi-ui --mode holography  # Launch directly into Mode 6 3D Wi-Fi Holography ([ / ] focuses depth)
-seefi-ui --live-wifi        # Zero-hardware live OS Wi-Fi spectrum ([B] cycles 2.4/5/6 GHz)
+seefi-ui --live-wifi        # Zero-hardware OS Wi-Fi scan list ([B] cycles 2.4/5/6 GHz; approximate levels, not a spectrum)
 ```
 
 ---

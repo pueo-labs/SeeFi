@@ -31,15 +31,17 @@ cat /dev/ttyACM0 | seefi live-csi --source-file - --channel 36 --max-seconds 180
   --session-id day1-empty --label quiet-empty --record-out day1-empty.seefi-csi
 
 # Freeze the detectors, naming the ONE that the holdout will judge.
-seefi csi-freeze --primary b1-espectre-mvs --out day1.seefi-freeze day1-empty.seefi-csi
+# b7-motion-share needs no calibration, so Day-1 sessions are optional (pass them to also record
+# b1-b4 as exploratory comparators).
+seefi csi-freeze --primary b7-motion-share --out day1.seefi-freeze [day1-empty.seefi-csi]
 
 # Day 2 or later: record the holdout, list it as file,onset_ms, and score it once.
 seefi csi-qualify --frozen day1.seefi-freeze --manifest holdout.csv --report-out report.txt
 ```
 
 - Session files hold amplitudes only, with no MAC addresses. They cannot be committed to this repository.
-- Only the primary detector can pass. The other three are reported as `EXPLORATORY`, because choosing the best of four afterwards would inflate the chance of a false pass.
-- Holdout sessions must be captured at least 12 hours after the last Day-1 session and after the freeze. Calibration files are refused.
+- Only the primary detector can pass. `b7-motion-share` is the default primary detector SeeFi ships in `watch-motion`; `b1`–`b4` remain available as `EXPLORATORY` comparators when Day-1 quiet sessions are provided.
+- Holdout sessions must be captured at least 12 hours after the last Day-1 session (or freeze time for a `b7`-only freeze) and after the freeze. Calibration files are refused.
 - Time when the detector was unavailable does not count toward the 3 hours. A detector also fails if it spends more than 1% of still time in alarm, since one alarm that never clears is only one event.
 - An alarm that was already on when motion started does not count as a detection.
 

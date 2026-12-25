@@ -19,7 +19,7 @@ use crate::palette::{PaletteKind, PaletteLut, Rgb8, tokens};
 use crate::provenance::SourceKind;
 use crate::render::FrameBuffer;
 use crate::sha256::sha256_hex;
-use crate::spectrum::{BinSample, SpectrumTimeline, SweepRow};
+use crate::spectrum::{AcquisitionGap, BinSample, GapReason, SpectrumTimeline, SweepRow};
 use crate::units::{
     CalibrationState, FrequencyRange, Hz, MonotonicNs, TimestampPair, TimestampProvenance,
 };
@@ -554,15 +554,150 @@ pub fn scan_live_os_wifi(
     }
 }
 
-/// Project one or more Wi-Fi scan snapshots onto an authentic 802.11 OFDM `SpectrumTimeline`.
+/// One event emitted by a live or recorded Wi-Fi scan loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WifiScanEvent {
+    /// A scan snapshot with its measured monotonic arrival timestamp in milliseconds.
+    Snapshot {
+        /// Host monotonic time when the scan returned (milliseconds since session start).
+        captured_ms: u64,
+        /// Privacy-scrubbed observations reported by the OS scan list.
+        observations: Vec<WifiScanObservation>,
+    },
+    /// An explicit missing-data interval (failed scan or cached list with no new readings).
+    Gap {
+        /// Start of the missing interval (milliseconds since session start).
+        start_ms: u64,
+        /// End of the missing interval (milliseconds since session start).
+        end_ms: u64,
+        /// Why no fresh row was recorded.
+        reason: GapReason,
+    },
+}
+
+/// Result of a live OS Wi-Fi scan annotated with cache-freshness metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveWifiScanResult {
+    /// OS backend name (`windows-netsh-wlan`, `linux-nmcli-wifi`, or `macos-system-profiler`).
+    pub backend: &'static str,
+    /// Privacy-scrubbed observations returned by the scan.
+    pub observations: Vec<WifiScanObservation>,
+    /// Deterministic fingerprint of `(anon_id, channel, rounded_rssi)` for change detection.
+    pub fingerprint: String,
+    /// Maximum NetworkManager `AccessPoint.LastSeen` (`CLOCK_BOOTTIME` seconds) on Linux, if known.
+    pub nm_last_seen_s: Option<i64>,
+    /// Whether this scan contains newer readings than the previous cycle.
+    pub is_fresh: bool,
+}
+
+/// Short honest label for scan-list-derived timelines (not a raw RF spectrum receiver).
+pub const WIFI_SCAN_HONEST_NOTE: &str =
+    "derived from a Wi-Fi scan list (approximate levels), not a spectrum";
+
+/// Compute a deterministic fingerprint of a scan snapshot so repeated cached OS lists can be
+/// distinguished from fresh observations.
+#[must_use]
+pub fn wifi_snapshot_fingerprint(observations: &[WifiScanObservation]) -> String {
+    let mut parts: Vec<String> = observations
+        .iter()
+        .map(|o| format!("{}:{}:{:.0}", o.anon_id, o.channel, o.rssi_dbm))
+        .collect();
+    parts.sort();
+    sha256_hex(parts.join("|").as_bytes())
+}
+
+/// Query NetworkManager's maximum `AccessPoint.LastSeen` (`CLOCK_BOOTTIME` seconds) via `busctl`.
 ///
-/// Always tags `CalibrationState::Uncalibrated` and preserves explicit `source` provenance
-/// (`SourceKind::Live` for real OS scans, `SourceKind::Synthetic` for offline tests).
-pub fn wifi_snapshots_to_timeline(
+/// Returns `None` when `busctl` is unavailable or fails so callers can fall back to fingerprint
+/// comparison without failing the scan.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn query_nm_max_last_seen_s() -> Option<i64> {
+    let tree = Command::new("busctl")
+        .args([
+            "--system",
+            "tree",
+            "--list",
+            "org.freedesktop.NetworkManager",
+        ])
+        .output()
+        .ok()?;
+    if !tree.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&tree.stdout);
+    let mut best: Option<i64> = None;
+    for path in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|p| p.contains("/org/freedesktop/NetworkManager/AccessPoint/"))
+        .take(32)
+    {
+        let prop = Command::new("busctl")
+            .args([
+                "--system",
+                "get-property",
+                "org.freedesktop.NetworkManager",
+                path,
+                "org.freedesktop.NetworkManager.AccessPoint",
+                "LastSeen",
+            ])
+            .output()
+            .ok()?;
+        if !prop.status.success() {
+            continue;
+        }
+        let val_text = String::from_utf8_lossy(&prop.stdout);
+        // `busctl get-property` prints e.g. `i 1423`
+        if let Some(secs) = val_text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            best = Some(best.map_or(secs, |prev| prev.max(secs)));
+        }
+    }
+    best
+}
+
+/// Run a live OS Wi-Fi scan and determine whether it produced fresh data compared with the prior cycle.
+pub fn scan_live_os_wifi_checked(
+    session_salt: u64,
+    include_ssids: bool,
+    prev_fingerprint: Option<&str>,
+    prev_nm_last_seen_s: Option<i64>,
+) -> Result<LiveWifiScanResult, CoreError> {
+    let (backend, observations) = scan_live_os_wifi(session_salt, include_ssids)?;
+    let fingerprint = wifi_snapshot_fingerprint(&observations);
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let nm_last_seen_s = query_nm_max_last_seen_s();
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let nm_last_seen_s: Option<i64> = None;
+
+    let is_fresh = match (nm_last_seen_s, prev_nm_last_seen_s) {
+        (Some(cur), Some(prev)) if cur >= 0 => cur > prev,
+        _ => prev_fingerprint.is_none_or(|prev| prev != fingerprint),
+    };
+    Ok(LiveWifiScanResult {
+        backend,
+        observations,
+        fingerprint,
+        nm_last_seen_s,
+        is_fresh,
+    })
+}
+
+/// Project timestamped Wi-Fi scan-list events onto a sparse `SpectrumTimeline`.
+///
+/// Honesty invariants (Issues #26 and #27):
+/// - Stamps every snapshot with its measured `captured_ms` (never recomputed from row index).
+/// - Emits explicit `AcquisitionGap` bands for failed scans or cache-only cycles.
+/// - Leaves unmeasured frequencies between AP channels as `BinSample::Missing` (zero fabricated
+///   noise-floor texture) and draws each AP as a flat bar at its reported approximate level (zero
+///   fabricated OFDM ripple or skirts).
+pub fn wifi_events_to_timeline(
     source: SourceKind,
     band: WifiBand,
-    snapshots: &[Vec<WifiScanObservation>],
-    sweep_interval_ms: u64,
+    events: &[WifiScanEvent],
 ) -> Result<SpectrumTimeline, CoreError> {
     let (low_mhz, high_mhz, n_bins) = match band {
         WifiBand::Band24Ghz => (2400_u64, 2495_u64, 380_usize),
@@ -574,74 +709,100 @@ pub fn wifi_snapshots_to_timeline(
     let cal = CalibrationState::Uncalibrated;
     let mut timeline = SpectrumTimeline::new(source, cal.clone());
 
-    let step_ms = sweep_interval_ms.max(50);
-    for (row_idx, obs_list) in snapshots.iter().enumerate() {
-        let mut linear_mw = vec![10.0_f64.powf(-96.0 / 10.0); n_bins];
-        // Subtle deterministic thermal texture (+/- 0.7 dB) so floor looks physical, not synthetic flatline
-        for (bi, slot) in linear_mw.iter_mut().enumerate() {
-            let h = (((row_idx as u64)
-                .wrapping_mul(0x9E37_79B9)
-                .wrapping_add((bi as u64).wrapping_mul(0xBF58_476D))
-                >> 16)
-                & 0xFF) as f64;
-            let jitter_db = (h / 255.0 - 0.5) * 1.4;
-            *slot = 10.0_f64.powf((-95.5 + jitter_db) / 10.0);
-        }
-
-        for obs in obs_list {
-            if obs.band != band {
-                continue;
+    for event in events {
+        match event {
+            WifiScanEvent::Gap {
+                start_ms,
+                end_ms,
+                reason,
+            } => {
+                let end = (*end_ms).max(start_ms.saturating_add(1));
+                let gap = AcquisitionGap::try_new(
+                    MonotonicNs::from_ms(*start_ms),
+                    MonotonicNs::from_ms(end),
+                    *reason,
+                )?;
+                timeline.push_gap(gap);
             }
-            let fc = f64::from(obs.center_mhz);
-            let half_bw = f64::from(obs.bandwidth_mhz.max(20)) * 0.5;
-            let peak_lin = 10.0_f64.powf(f64::from(obs.rssi_dbm) / 10.0);
-
-            for (bi, slot) in linear_mw.iter_mut().enumerate() {
-                let f_bin = (low_mhz as f64)
-                    + ((bi as f64 + 0.5) / (n_bins as f64)) * ((high_mhz - low_mhz) as f64);
-                let df = (f_bin - fc).abs();
-                if df > half_bw * 1.65 {
-                    continue;
-                }
-                // Authentic 802.11 OFDM flat-top spectral mask with steep raised-cosine skirts
-                let mask_db = if df <= half_bw * 0.82 {
-                    // Mild subcarrier ripple across occupied OFDM channel
-                    -0.35 * ((df / half_bw) * core::f64::consts::TAU * 3.0).cos().abs()
-                } else {
-                    let t = ((df - half_bw * 0.82) / (half_bw * 0.83)).clamp(0.0, 1.0);
-                    -30.0 * t * t
-                };
-                *slot += peak_lin * 10.0_f64.powf(mask_db / 10.0);
-            }
-        }
-
-        let mut bins = Vec::with_capacity(n_bins);
-        for p_lin in linear_mw {
-            let db = (10.0 * p_lin.max(1e-12).log10()) as f32;
-            bins.push(BinSample::try_value(db.clamp(-105.0, -10.0))?);
-        }
-
-        let row = SweepRow::try_new(
-            TimestampPair {
-                monotonic: MonotonicNs::from_ms((row_idx as u64) * step_ms + 100),
-                wall_utc: None,
-                provenance: match source {
-                    SourceKind::Live => TimestampProvenance::HostArrival,
-                    SourceKind::Replay | SourceKind::Synthetic => {
-                        TimestampProvenance::SyntheticDeterministic
+            WifiScanEvent::Snapshot {
+                captured_ms,
+                observations,
+            } => {
+                let mut linear_mw: Vec<Option<f64>> = vec![None; n_bins];
+                for obs in observations {
+                    if obs.band != band {
+                        continue;
                     }
-                },
-            },
-            range,
-            bin_width,
-            &cal,
-            None,
-            bins,
-        )?;
-        let _ = timeline.push_sweep(row)?;
+                    let fc = f64::from(obs.center_mhz);
+                    let half_bw = f64::from(obs.bandwidth_mhz.max(20)) * 0.5;
+                    let level_lin = 10.0_f64.powf(f64::from(obs.rssi_dbm) / 10.0);
+
+                    for (bi, slot) in linear_mw.iter_mut().enumerate() {
+                        let f_bin = (low_mhz as f64)
+                            + ((bi as f64 + 0.5) / (n_bins as f64)) * ((high_mhz - low_mhz) as f64);
+                        if (f_bin - fc).abs() <= half_bw {
+                            *slot = Some(slot.unwrap_or(0.0) + level_lin);
+                        }
+                    }
+                }
+
+                let mut bins = Vec::with_capacity(n_bins);
+                for slot in linear_mw {
+                    match slot {
+                        Some(p_lin) => {
+                            let db = (10.0 * p_lin.max(1e-12).log10()) as f32;
+                            bins.push(BinSample::try_value(db.clamp(-105.0, -10.0))?);
+                        }
+                        None => bins.push(BinSample::Missing),
+                    }
+                }
+
+                let row = SweepRow::try_new(
+                    TimestampPair {
+                        monotonic: MonotonicNs::from_ms(*captured_ms),
+                        wall_utc: None,
+                        provenance: match source {
+                            SourceKind::Live => TimestampProvenance::HostArrival,
+                            SourceKind::Replay | SourceKind::Synthetic => {
+                                TimestampProvenance::SyntheticDeterministic
+                            }
+                        },
+                    },
+                    range,
+                    bin_width,
+                    &cal,
+                    None,
+                    bins,
+                )?;
+                let _ = timeline.push_sweep(row)?;
+            }
+        }
     }
 
     Ok(timeline)
+}
+
+/// Project one or more Wi-Fi scan snapshots onto a sparse `SpectrumTimeline` with flat channel
+/// bars and `BinSample::Missing` outside reported channels (no synthetic noise floor or skirts).
+///
+/// Always tags `CalibrationState::Uncalibrated` and preserves explicit `source` provenance.
+/// Live callers should prefer [`wifi_events_to_timeline`] with measured timestamps and gaps.
+pub fn wifi_snapshots_to_timeline(
+    source: SourceKind,
+    band: WifiBand,
+    snapshots: &[Vec<WifiScanObservation>],
+    sweep_interval_ms: u64,
+) -> Result<SpectrumTimeline, CoreError> {
+    let step_ms = sweep_interval_ms.max(50);
+    let events: Vec<WifiScanEvent> = snapshots
+        .iter()
+        .enumerate()
+        .map(|(row_idx, obs_list)| WifiScanEvent::Snapshot {
+            captured_ms: (row_idx as u64) * step_ms + 100,
+            observations: obs_list.clone(),
+        })
+        .collect();
+    wifi_events_to_timeline(source, band, &events)
 }
 
 /// 2D Walk-Around Log-Distance RSSI Multilateration with exact 95% Fisher CRLB ellipse.
@@ -1455,5 +1616,62 @@ mod tests {
             .unwrap();
         let png = fb.to_png_bytes();
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn wifi_events_preserve_measured_times_gaps_and_missing_floor() {
+        let obs = vec![WifiScanObservation {
+            anon_id: "AP-0001".to_owned(),
+            ssid_opt: None,
+            channel: 6,
+            center_mhz: 2437,
+            bandwidth_mhz: 20,
+            rssi_dbm: -55.0,
+            band: WifiBand::Band24Ghz,
+        }];
+        let events = vec![
+            WifiScanEvent::Snapshot {
+                captured_ms: 420,
+                observations: obs.clone(),
+            },
+            WifiScanEvent::Gap {
+                start_ms: 2_200,
+                end_ms: 4_100,
+                reason: GapReason::StalledStream,
+            },
+            WifiScanEvent::Snapshot {
+                captured_ms: 6_350,
+                observations: obs,
+            },
+        ];
+        let tl = wifi_events_to_timeline(SourceKind::Live, WifiBand::Band24Ghz, &events).unwrap();
+        assert_eq!(tl.entries().len(), 3);
+        let crate::spectrum::TimelineEntry::Sweep(r0) = &tl.entries()[0] else {
+            panic!("expected sweep 0");
+        };
+        assert_eq!(r0.timestamp().monotonic.as_ns(), 420_000_000);
+        // Far from channel 6 (2437 MHz ± 10 MHz), bins must be Missing (no fabricated floor!).
+        assert_eq!(r0.bins()[0], BinSample::Missing);
+        // Inside channel 6 (near 2437 MHz), bins must be flat at -55 dBm (no ripple/skirt).
+        let mid_db = r0.bins()[148].as_finite_db().unwrap();
+        assert!((mid_db - (-55.0)).abs() < 0.01, "got {mid_db}");
+        assert!(matches!(
+            tl.entries()[1],
+            crate::spectrum::TimelineEntry::Gap(_)
+        ));
+        let crate::spectrum::TimelineEntry::Sweep(r2) = &tl.entries()[2] else {
+            panic!("expected sweep 2");
+        };
+        assert_eq!(r2.timestamp().monotonic.as_ns(), 6_350_000_000);
+        // 2D and 3D render cleanly with sparse Missing bins and explicit gaps.
+        let img =
+            crate::render::render_instrument(&tl, crate::render::RenderConfig::default()).unwrap();
+        assert_eq!(img.width, 1440);
+        let img3d = crate::scene_terrain::render_terrain_3d(
+            &tl,
+            crate::scene_terrain::Terrain3DConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(img3d.width, 1440);
     }
 }

@@ -223,7 +223,7 @@ function Invoke-ReleaseInstall {
 
 function Install-FromSource {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw "cargo is not installed. Install Rust (>= 1.85) from https://rustup.rs and re-run with SEEFI_FROM_SOURCE=1."
+        throw "cargo is not installed. Install Rust (>= 1.88) from https://rustup.rs and re-run with SEEFI_FROM_SOURCE=1."
     }
     Write-Host "Building seefi (0 external crates) and seefi-ui (winit + softbuffer) from source..."
     & cargo install --git "https://github.com/$Repo.git" --locked --force seefi-cli seefi-ui

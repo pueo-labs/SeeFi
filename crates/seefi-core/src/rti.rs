@@ -142,6 +142,8 @@ pub struct RtiReconstruction {
     pub alert_threshold: f32,
     /// Number of online links contributing to this reconstruction frame (`<= solver.links.len()`).
     pub online_links: usize,
+    /// Log/gateway monotonic timestamp in milliseconds when reconstructed from a mesh stream.
+    pub log_ts_ms: Option<u64>,
 }
 
 /// Precomputed exact Tikhonov-MAP Radio Tomographic Imaging solver (`Pi = C W^T (W C W^T + alpha I)^-1`).
@@ -467,6 +469,7 @@ impl RtiSolver {
             max_value: max_val,
             alert_threshold,
             online_links: m,
+            log_ts_ms: None,
         })
     }
 
@@ -634,6 +637,7 @@ impl RtiSolver {
                 max_value: 0.0,
                 alert_threshold,
                 online_links: 0,
+                log_ts_ms: None,
             });
         }
 
@@ -727,6 +731,7 @@ impl RtiSolver {
             max_value: max_val,
             alert_threshold,
             online_links: mo,
+            log_ts_ms: None,
         })
     }
 

@@ -301,6 +301,7 @@ impl RtiMeshTracker {
         let mut recon = self
             .solver
             .reconstruct_with_noise(source, &observed, &noise)?;
+        recon.log_ts_ms = self.clock.now_ms;
         if let Some(finder) = &self.finder {
             let people = finder.find(&observed, &noise)?;
             recon.hotspots = people.iter().map(|p| self.solver.marker(p)).collect();
@@ -937,6 +938,7 @@ mod tests {
         let recon = summary
             .last_reconstruction
             .expect("expected final RTI frame");
+        assert_eq!(recon.log_ts_ms, Some(5600));
         assert!(
             recon.online_links < 55 && recon.online_links >= 44,
             "expected ~25% dropped links, got online={}",

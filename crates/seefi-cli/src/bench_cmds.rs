@@ -12,9 +12,9 @@ use seefi_core::array_phase::audit_phase_csv;
 use seefi_core::case_file::Case;
 use seefi_core::csi::MotionVerdict;
 use seefi_core::csi_bench::{
-    CsiFreeze, CsiQualifier, CsiSessionHeader, CsiSessionWriter, QualificationStatus,
-    RecordedCsiSession, format_qualification, freeze_baselines, parse_holdout_manifest,
-    parse_session_label, read_csi_session,
+    CsiFreeze, CsiQualifier, CsiSessionHeader, CsiSessionWriter, PrimaryDetector,
+    QualificationStatus, RecordedCsiSession, format_qualification, freeze_baselines,
+    freeze_primary, parse_holdout_manifest, parse_session_label, read_csi_session,
 };
 use seefi_core::csi_detectors::{BaselineKind, WindowVerdict};
 use seefi_core::csi_fixture::generate_synthetic_csi_bank;
@@ -223,7 +223,7 @@ fn load_session(path: &Path) -> Result<RecordedCsiSession, String> {
     read_csi_session(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// `csi-freeze --primary <DETECTOR> --out <FILE> <SESSION>...`
+/// `csi-freeze --primary <DETECTOR> --out <FILE> [SESSION...]`
 pub fn cmd_csi_freeze(args: &[String]) -> CmdResult {
     let out = PathBuf::from(required(args, "--out")?);
     if out.exists() {
@@ -232,8 +232,8 @@ pub fn cmd_csi_freeze(args: &[String]) -> CmdResult {
             out.display()
         ));
     }
-    let ids = BaselineKind::ALL.map(BaselineKind::id).join(", ");
-    let primary = BaselineKind::from_id(
+    let ids = PrimaryDetector::ALL_IDS_HELP;
+    let primary = PrimaryDetector::from_id(
         required(args, "--primary")
             .map_err(|e| format!("{e}: choose the one detector the holdout will judge ({ids})"))?,
     )
@@ -242,13 +242,13 @@ pub fn cmd_csi_freeze(args: &[String]) -> CmdResult {
         .into_iter()
         .map(|p| load_session(Path::new(p)))
         .collect::<Result<Vec<_>, _>>()?;
-    let freeze = freeze_baselines(&sessions, primary, unix_now()?).map_err(text)?;
+    let freeze = freeze_primary(&sessions, primary, unix_now()?).map_err(text)?;
     create_parent(&out)?;
     fs::write(&out, freeze.to_text()).map_err(text)?;
     println!(
-        "froze {} detectors (primary {}) from {} quiet session(s), source={} -> {}",
-        freeze.baselines.len(),
+        "froze {} (plus {} calibrated comparator(s)) from {} quiet session(s), source={} -> {}",
         primary.id(),
+        freeze.baselines.len(),
         sessions.len(),
         freeze.source.badge(),
         out.display()
@@ -651,6 +651,21 @@ pub fn run_verify_bench_tools() -> CmdResult {
         })
     {
         return Err("CSI rehearsal did not match the Gate G4 suite".to_owned());
+    }
+
+    // Also rehearse freezing calibration-free b7-motion-share with no Day-1 sessions.
+    let b7_freeze = freeze_primary(&[], PrimaryDetector::MotionShare, 0).map_err(text)?;
+    let mut b7_q = CsiQualifier::new(CsiFreeze::from_text(&b7_freeze.to_text()).map_err(text)?);
+    for s in &bank.day2_holdout {
+        b7_q.push(&rehearse_session(s)?, s.motion_onset_ms)
+            .map_err(text)?;
+    }
+    let b7_results = b7_q.finish();
+    if b7_results.len() != 1
+        || b7_results[0].detector_id != DETECTOR_ID
+        || b7_results[0].status != QualificationStatus::Rehearsal
+    {
+        return Err("CSI b7-motion-share rehearsal failed".to_owned());
     }
 
     // HackRF: the steady fixture carrier is strongest in every sweep.

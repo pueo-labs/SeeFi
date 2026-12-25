@@ -31,6 +31,7 @@ pub fn run_repo_check(root: &Path) -> Result<String, Vec<String>> {
     let md_count = check_markdown_docs(root, &mut errors);
     check_workflows_public_safe(root, &mut errors);
     check_no_raw_captures(root, &mut errors);
+    check_installer_msrv(root, &mut errors);
     check_zero_external_crates(root, &mut errors);
 
     if errors.is_empty() {
@@ -427,10 +428,46 @@ fn check_zero_external_crates(root: &Path, errors: &mut Vec<String>) {
     }
 }
 
+/// Ensures both installers advertise the exact `rust-version` declared in the workspace `Cargo.toml`.
+fn check_installer_msrv(root: &Path, errors: &mut Vec<String>) {
+    let cargo_path = root.join("Cargo.toml");
+    let cargo_text = match fs::read_to_string(&cargo_path) {
+        Ok(s) => s,
+        Err(err) => {
+            errors.push(format!("Cargo.toml: failed to read for MSRV check: {err}"));
+            return;
+        }
+    };
+    let Some(msrv) = cargo_text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("rust-version")?;
+        let val = rest.trim_start().strip_prefix('=')?.trim();
+        let unquoted = val.trim_matches('"').trim_matches('\'').trim();
+        (!unquoted.is_empty()).then_some(unquoted.to_owned())
+    }) else {
+        errors.push("Cargo.toml: missing workspace rust-version for installer check".to_owned());
+        return;
+    };
+
+    let expected = format!("(>= {msrv})");
+    for rel in ["scripts/install.sh", "scripts/install.ps1"] {
+        let path = root.join(rel);
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                if !text.contains(&expected) {
+                    errors.push(format!(
+                        "{rel}: expected Rust version hint '{expected}' to match Cargo.toml rust-version = \"{msrv}\""
+                    ));
+                }
+            }
+            Err(err) => errors.push(format!("{rel}: failed to read for MSRV check: {err}")),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{audit_readme_surface, check_workflows_public_safe};
+    use super::{audit_readme_surface, check_installer_msrv, check_workflows_public_safe};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -493,6 +530,41 @@ mod tests {
         .unwrap();
         let mut errors = Vec::new();
         check_workflows_public_safe(&root, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installer_msrv_matches_workspace_rust_version() {
+        let root = scratch("msrv");
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace.package]\nrust-version = \"1.88\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("scripts/install.sh"),
+            "echo \"Install Rust (>= 1.88)\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("scripts/install.ps1"),
+            "throw \"Install Rust (>= 1.85)\"\n",
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        check_installer_msrv(&root, &mut errors);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("install.ps1"));
+
+        fs::write(
+            root.join("scripts/install.ps1"),
+            "throw \"Install Rust (>= 1.88)\"\n",
+        )
+        .unwrap();
+        errors.clear();
+        check_installer_msrv(&root, &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
         fs::remove_dir_all(root).unwrap();
     }

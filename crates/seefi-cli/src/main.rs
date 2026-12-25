@@ -1937,7 +1937,7 @@ fn cmd_scan_wifi(args: &[String]) -> Result<(), String> {
                 }
             }
         };
-        let snaps = vec![obs; 24];
+        let snaps = vec![obs];
         let tl = wifi_snapshots_to_timeline(SourceKind::Live, render_band, &snaps, 250)
             .map_err(|e| e.to_string())?;
         let fb = render_instrument(&tl, RenderConfig::default()).map_err(|e| e.to_string())?;
@@ -1950,7 +1950,7 @@ fn cmd_scan_wifi(args: &[String]) -> Result<(), String> {
         let digest = sha256_hex(&png);
         fs::write(&out_path, &png).map_err(|e| e.to_string())?;
         println!(
-            "  rendered live {} Wi-Fi spectrum -> {} ({} bytes, sha256={})",
+            "  rendered single {} Wi-Fi scan-list snapshot (approximate levels, not a spectrum or time history) -> {} ({} bytes, sha256={})",
             render_band.label(),
             out_path.display(),
             png.len(),

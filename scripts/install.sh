@@ -334,7 +334,7 @@ try_release_install() {
 
 install_from_source() {
     if ! command -v cargo >/dev/null 2>&1; then
-        err "cargo is not installed. Install Rust (>= 1.85) from https://rustup.rs and re-run with SEEFI_FROM_SOURCE=1."
+        err "cargo is not installed. Install Rust (>= 1.88) from https://rustup.rs and re-run with SEEFI_FROM_SOURCE=1."
     fi
     say "Building ${BIN_NAME} (0 external crates) and ${UI_NAME} (winit + softbuffer) from source..."
     cargo install --git "https://github.com/${REPO}.git" --locked --force seefi-cli seefi-ui

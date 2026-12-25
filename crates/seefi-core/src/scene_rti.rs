@@ -383,7 +383,7 @@ pub fn render_rti_3d(
     // 9. STUDIO 3D CHROME, CALIBRATED COLORBAR & AXIS GIZMO
     // -------------------------------------------------------------------------
     let active_links = recon.link_deltas_db.iter().filter(|&&d| d > 0.75).count();
-    let telemetry = format!(
+    let base_telemetry = format!(
         "{} NODES ({}/{} LINKS · {} PERTURBED)  ·  TIKHONOV-MAP  ·  HOTSPOTS {}",
         solver.nodes.len(),
         recon.online_links,
@@ -391,6 +391,15 @@ pub fn render_rti_3d(
         active_links,
         recon.hotspots.len(),
     );
+    let telemetry = match recon.log_ts_ms {
+        Some(ms) => {
+            let mins = ms / 60_000;
+            let secs = (ms % 60_000) / 1_000;
+            let tenths = (ms % 1_000) / 100;
+            format!("T+{mins:02}:{secs:02}.{tenths}  ·  {base_telemetry}")
+        }
+        None => base_telemetry,
+    };
     let footer_left = format!(
         "ROOM {:.1}x{:.1}x{:.1} m · DRYWALL -{:.1} dB · CAM AZ {:.0} DEG · EL {:.0} DEG",
         room.width_m,
