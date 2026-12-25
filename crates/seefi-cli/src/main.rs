@@ -154,11 +154,15 @@ fn print_help() {
         "  import-esp-csi <CSV>                    Parse ESP-CSI CSV (scrubbing MACs at boundary)"
     );
     println!(
-        "  live-csi --source-file <PATH|-> [--max-frames <N>] [--channel <CH>] [--receipt-out <JSON>]"
+        "  live-csi [--source-file <PATH|-> | --espectre <URL>] [--max-frames <N>] [--channel <CH>]"
     );
     println!(
-        "                                          Stream ESP-CSI lines (MAC-scrubbed aggregate receipt)"
+        "           [--receipt-out <JSON>]       Stream ESP-CSI or ESPectre V8 (MAC/device_id scrubbed)"
     );
+    println!("  watch-motion [--source-file <PATH|-> | --espectre <URL>] [--max-seconds <N>]");
+    println!("                                          Live b7-motion-share watch (experimental)");
+    println!("  home-test seal --recording <F> --labels <CSV> --out <SEAL> --consent-all-present");
+    println!("  home-test score <SEAL> --recording <F> --labels <CSV> --out <RECEIPT>");
     println!(
         "  verify-csi-stream                       Verify streaming ESP-CSI ingestion & MAC scrubbing"
     );
@@ -1617,6 +1621,48 @@ fn cmd_import_esp_csi(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_live_csi(args: &[String]) -> Result<(), String> {
+    if let Some(url) = parse_flag_value(args, "--espectre") {
+        use seefi_core::espectre::{
+            ESPECTRE_PAUSE_NOTICE, open_espectre_http_stream, stream_espectre_frames,
+        };
+        let max_frames = bench_cmds::flag(args, "--max-frames")?.unwrap_or(200);
+        let session_id: String = parse_flag_value(args, "--session-id")
+            .unwrap_or("espectre-live-session")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(64)
+            .collect();
+        eprintln!("{ESPECTRE_PAUSE_NOTICE}");
+        let stream = open_espectre_http_stream(url, std::time::Duration::from_secs(10))
+            .map_err(|e| e.to_string())?;
+        let mut subcarriers = 0usize;
+        let summary = stream_espectre_frames(stream, max_frames, |f, _| {
+            subcarriers = f.subcarriers().len();
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        let json = format!(
+            "{{\n  \"session_id\": \"{}\",\n  \"source\": \"LIVE\",\n  \"transport\": \"espectre-http-v8\",\n  \"frames_read\": {},\n  \"subcarriers_per_frame\": {},\n  \"sequence_gaps\": {},\n  \"missing_records\": {},\n  \"device_dropped_total\": {},\n  \"device_backpressured_total\": {},\n  \"device_id_retained\": false,\n  \"mac_addresses_retained\": false\n}}\n",
+            session_id,
+            summary.frames_read,
+            subcarriers,
+            summary.sequence_gaps,
+            summary.missing_records,
+            summary.device_dropped_total,
+            summary.device_backpressured_total,
+        );
+        if let Some(path) = parse_flag_value(args, "--receipt-out").map(PathBuf::from) {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&path, json.as_bytes()).map_err(|e| e.to_string())?;
+            eprintln!("wrote aggregate ESPectre CSI receipt: {}", path.display());
+        }
+        print!("{json}");
+        return Ok(());
+    }
     let source_spec = parse_flag_value(args, "--source-file").unwrap_or("-");
     let max_seconds = bench_cmds::flag(args, "--max-seconds")?;
     let limits = CsiStreamLimits {
@@ -2239,6 +2285,7 @@ fn main() -> ExitCode {
         Some("case") => exit_with("error", bench_cmds::cmd_case(&args[1..])),
         Some("plan-layout") => exit_with("error", bench_cmds::cmd_plan_layout(&args[1..])),
         Some("watch-motion") => exit_with("error", bench_cmds::cmd_watch_motion(&args[1..])),
+        Some("home-test") => exit_with("error", bench_cmds::cmd_home_test(&args[1..])),
         Some("field-csi") => exit_with("error", bench_cmds::cmd_field_csi(&args[1..])),
         Some("field-people") => exit_with("error", bench_cmds::cmd_field_people(&args[1..])),
         Some("field-ranging") => exit_with("error", bench_cmds::cmd_field_ranging(&args[1..])),

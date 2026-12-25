@@ -20,6 +20,9 @@ use seefi_core::csi_detectors::{BaselineKind, WindowVerdict};
 use seefi_core::csi_fixture::generate_synthetic_csi_bank;
 use seefi_core::csi_frame::CsiSession;
 use seefi_core::error::CoreError;
+use seefi_core::espectre::{
+    ESPECTRE_PAUSE_NOTICE, open_espectre_http_stream, stream_espectre_frames,
+};
 use seefi_core::field_csi::{
     Block, DETECTORS, DetectorSet, Tallies, Tally, parse_3do, parse_blocks, split_in_half,
 };
@@ -27,6 +30,7 @@ use seefi_core::field_people::{Dataset, PeopleTest, parse_positions_cm};
 use seefi_core::field_rti::{FieldConfig, FieldRti, parse_link_frames, parse_scenes};
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_bench::{measure_cw, measure_disconnect, measure_linearity};
+use seefi_core::home_test::{HomeTestSeal, create_seal, score_sealed_frames};
 use seefi_core::kraken_doa::{
     KrakenBearing, format_kraken_row, parse_kraken_row, triangulate_kraken,
 };
@@ -152,18 +156,35 @@ pub fn record_csi(
     Ok(summary)
 }
 
-/// `watch-motion --source-file <PATH|-> [--max-seconds <N>]`
+/// `watch-motion [--source-file <PATH|-> | --espectre <URL>] [--max-seconds <N>]`
 pub fn cmd_watch_motion(args: &[String]) -> CmdResult {
     let limits = CsiStreamLimits {
         max_frames: usize::MAX,
         max_seconds: flag(args, "--max-seconds")?,
     };
-    let spec = crate::parse_flag_value(args, "--source-file").unwrap_or("-");
-    let (reader, source) = open_stream(spec)?;
+    let espectre_url = crate::parse_flag_value(args, "--espectre");
+    let source = if espectre_url.is_some() {
+        SourceKind::Live
+    } else {
+        let spec = crate::parse_flag_value(args, "--source-file").unwrap_or("-");
+        if spec == "-" {
+            SourceKind::Live
+        } else {
+            let file = File::open(spec).map_err(|e| format!("failed to open {spec}: {e}"))?;
+            if file.metadata().is_ok_and(|m| m.is_file()) {
+                SourceKind::Replay
+            } else {
+                SourceKind::Live
+            }
+        }
+    };
     println!(
         "SEEFI MOTION WATCH (source={}, detector={DETECTOR_ID}, experimental)",
         source.badge()
     );
+    if espectre_url.is_some() {
+        println!("{ESPECTRE_PAUSE_NOTICE}");
+    }
     println!("Lines appear when the state changes. Fans and people next door count as motion too.");
 
     let mut shown = None;
@@ -194,18 +215,37 @@ pub fn cmd_watch_motion(args: &[String]) -> CmdResult {
         }
     };
     let mut monitor = MotionMonitor::default();
-    let summary = stream_esp_csi(reader, source, 0, limits, |frame| {
-        monitor.push(frame).into_iter().for_each(&mut show);
-        Ok(())
-    })
-    .map_err(text)?;
+    let frames_read = if let Some(url) = espectre_url {
+        let stream =
+            open_espectre_http_stream(url, std::time::Duration::from_secs(10)).map_err(text)?;
+        let summary = stream_espectre_frames(stream, usize::MAX, |frame, _| {
+            monitor.push(&frame).into_iter().for_each(&mut show);
+            Ok(())
+        })
+        .map_err(text)?;
+        if summary.sequence_gaps > 0 {
+            println!(
+                "Warning: {} stream sequence gap(s) ({} missing record(s)).",
+                summary.sequence_gaps, summary.missing_records
+            );
+        }
+        summary.frames_read as usize
+    } else {
+        let spec = crate::parse_flag_value(args, "--source-file").unwrap_or("-");
+        let (reader, _) = open_stream(spec)?;
+        let summary = stream_esp_csi(reader, source, 0, limits, |frame| {
+            monitor.push(frame).into_iter().for_each(&mut show);
+            Ok(())
+        })
+        .map_err(text)?;
+        summary.frames_ingested
+    };
     monitor.finish().into_iter().for_each(&mut show);
 
     let windows: u32 = counts.iter().sum();
     if windows == 0 {
         return Err(format!(
-            "nothing to judge: {} CSI frames were read, and 4 s of them are needed",
-            summary.frames_ingested
+            "nothing to judge: {frames_read} CSI frames were read, and 4 s of them are needed"
         ));
     }
     let share = |n: u32| 100.0 * f64::from(n) / f64::from(windows);
@@ -216,6 +256,111 @@ pub fn cmd_watch_motion(args: &[String]) -> CmdResult {
     );
     println!("No change detected never means the room is empty.");
     Ok(())
+}
+
+/// `home-test seal --recording <PATH> --labels <CSV> --out <SEAL.json> --chip <CHIP> --band <BAND> --consent-all-present`
+/// `home-test score <SEAL.json> --recording <PATH> --labels <CSV> --out <RECEIPT.json>`
+pub fn cmd_home_test(args: &[String]) -> CmdResult {
+    match args.first().map(String::as_str) {
+        Some("seal") => {
+            let sub = &args[1..];
+            let rec_path = PathBuf::from(required(sub, "--recording")?);
+            let lbl_path = PathBuf::from(required(sub, "--labels")?);
+            let out_path = PathBuf::from(required(sub, "--out")?);
+            if out_path.exists() {
+                return Err(format!(
+                    "{} already exists; a seal is never overwritten",
+                    out_path.display()
+                ));
+            }
+            let chip = parse_flag_value(sub, "--chip").unwrap_or("esp32-s3");
+            let band = parse_flag_value(sub, "--band").unwrap_or("2.4GHz");
+            let consent = sub.iter().any(|a| a == "--consent-all-present");
+            let rec_bytes = fs::read(&rec_path)
+                .map_err(|e| format!("failed to read {}: {e}", rec_path.display()))?;
+            let lbl_bytes = fs::read(&lbl_path)
+                .map_err(|e| format!("failed to read {}: {e}", lbl_path.display()))?;
+            let seal = create_seal(&rec_bytes, &lbl_bytes, chip, band, consent).map_err(text)?;
+            let json = seal.to_json();
+            create_parent(&out_path)?;
+            fs::write(&out_path, json.as_bytes()).map_err(text)?;
+            let seal_hash = sha256_hex(json.as_bytes());
+            println!(
+                "sealed home test -> {} (seal_sha256={seal_hash}, detector={DETECTOR_ID})",
+                out_path.display()
+            );
+            println!("Post the seal hash before scoring so the test stays blind.");
+            Ok(())
+        }
+        Some("score") => {
+            let sub = &args[1..];
+            let seal_path = positionals(sub)
+                .first()
+                .map(PathBuf::from)
+                .ok_or_else(|| "missing <SEAL.json> path".to_owned())?;
+            let rec_path = PathBuf::from(required(sub, "--recording")?);
+            let lbl_path = PathBuf::from(required(sub, "--labels")?);
+            let out_path = PathBuf::from(required(sub, "--out")?);
+            let mut marker_os = seal_path.as_os_str().to_owned();
+            marker_os.push(".scored");
+            let marker_path = PathBuf::from(marker_os);
+            if marker_path.exists() {
+                return Err(format!(
+                    "refusing second run: {} already exists (sealed home tests score once)",
+                    marker_path.display()
+                ));
+            }
+            if out_path.exists() {
+                return Err(format!(
+                    "refusing to overwrite existing receipt {}",
+                    out_path.display()
+                ));
+            }
+            let seal_bytes = fs::read(&seal_path)
+                .map_err(|e| format!("failed to read {}: {e}", seal_path.display()))?;
+            let seal_text = String::from_utf8(seal_bytes.clone())
+                .map_err(|_| "seal is not UTF-8".to_owned())?;
+            let seal = HomeTestSeal::from_json(&seal_text).map_err(text)?;
+            let rec_bytes = fs::read(&rec_path)
+                .map_err(|e| format!("failed to read {}: {e}", rec_path.display()))?;
+            let lbl_bytes = fs::read(&lbl_path)
+                .map_err(|e| format!("failed to read {}: {e}", lbl_path.display()))?;
+            let frames = if rec_bytes.starts_with(b"SEEFICS1") {
+                read_csi_session(&rec_bytes).map_err(text)?.session.frames
+            } else {
+                let mut parsed = Vec::new();
+                let limits = CsiStreamLimits {
+                    max_frames: usize::MAX,
+                    max_seconds: None,
+                };
+                stream_esp_csi(
+                    BufReader::new(rec_bytes.as_slice()),
+                    SourceKind::Replay,
+                    0,
+                    limits,
+                    |f| {
+                        parsed.push(f.clone());
+                        Ok(())
+                    },
+                )
+                .map_err(text)?;
+                parsed
+            };
+            let receipt = score_sealed_frames(&seal, &seal_bytes, &rec_bytes, &lbl_bytes, &frames)
+                .map_err(text)?;
+            let receipt_json = receipt.to_json();
+            create_parent(&out_path)?;
+            fs::write(&out_path, receipt_json.as_bytes()).map_err(text)?;
+            fs::write(&marker_path, receipt.seal_sha256.as_bytes()).map_err(text)?;
+            print!("{receipt_json}");
+            println!(
+                "wrote score-only receipt -> {} (no raw CSI, timestamps, MACs, or floorplan included)",
+                out_path.display()
+            );
+            Ok(())
+        }
+        _ => Err("usage: seefi home-test <seal|score> (see `seefi --help` for flags)".to_owned()),
+    }
 }
 
 fn load_session(path: &Path) -> Result<RecordedCsiSession, String> {
