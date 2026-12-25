@@ -240,6 +240,8 @@ struct InstrumentApp {
     rti_replay_speed: Arc<AtomicU32>,
     rti_replay_stop: Arc<AtomicBool>,
     rti_2d_view: bool,
+    rti_show_links: bool,
+    home_demo_mode: bool,
     rti_floorplan: HomeFloorplan,
     rti_activity: IncrementalActivityTracker,
     live_wifi_rx: Option<Receiver<WifiScanEvent>>,
@@ -324,6 +326,8 @@ impl InstrumentApp {
             rti_replay_speed: Arc::new(AtomicU32::new(1)),
             rti_replay_stop: Arc::new(AtomicBool::new(false)),
             rti_2d_view: false,
+            rti_show_links: true,
+            home_demo_mode: false,
             rti_floorplan: HomePreset::LabRoom.floorplan(),
             rti_activity: IncrementalActivityTracker::new(66),
             live_wifi_rx: None,
@@ -395,6 +399,8 @@ impl InstrumentApp {
             rti_replay_speed: Arc::new(AtomicU32::new(1)),
             rti_replay_stop: Arc::new(AtomicBool::new(false)),
             rti_2d_view: false,
+            rti_show_links: true,
+            home_demo_mode: false,
             rti_floorplan: HomePreset::LabRoom.floorplan(),
             rti_activity: IncrementalActivityTracker::new(66),
             live_wifi_rx: None,
@@ -754,7 +760,7 @@ impl InstrumentApp {
                                 total_links: solver.links.len(),
                                 transparent_room_bg: false,
                                 selected_node_id: None,
-                                show_links: true,
+                                show_links: self.rti_show_links,
                                 show_all_trails: false,
                             },
                         )
@@ -810,7 +816,7 @@ impl InstrumentApp {
                             total_links: solver.links.len(),
                             transparent_room_bg: false,
                             selected_node_id: None,
-                            show_links: true,
+                            show_links: self.rti_show_links,
                             show_all_trails: false,
                         },
                     )
@@ -1458,12 +1464,21 @@ impl ApplicationHandler for InstrumentApp {
                             ));
                         }
                         "l" | "L" => {
-                            self.config.scale.locked = !self.config.scale.locked;
-                            self.show_toast(if self.config.scale.locked {
-                                "SCALE: LOCKED"
+                            if self.mode == ViewMode::Rti3D && self.rti_2d_view {
+                                self.rti_show_links = !self.rti_show_links;
+                                self.show_toast(if self.rti_show_links {
+                                    "2D FLOORPLAN RF BEAMS: ON"
+                                } else {
+                                    "2D FLOORPLAN RF BEAMS: OFF"
+                                });
                             } else {
-                                "SCALE: AUTO"
-                            });
+                                self.config.scale.locked = !self.config.scale.locked;
+                                self.show_toast(if self.config.scale.locked {
+                                    "SCALE: LOCKED"
+                                } else {
+                                    "SCALE: AUTO"
+                                });
+                            }
                         }
                         "t" | "T" => {
                             self.turntable_orbit = !self.turntable_orbit;
@@ -1601,13 +1616,31 @@ impl ApplicationHandler for InstrumentApp {
                             }
                         }
                         "r" | "R" => {
-                            self.config.freq_view = None;
-                            self.config.scale = ScaleBounds::default();
-                            self.show_help = false;
-                            self.turntable_orbit = false;
-                            self.holo_focus_m = 2.00;
-                            self.camera = self.mode.default_camera();
-                            self.show_toast("VIEW RESET");
+                            if self.home_demo_mode
+                                && let Some(solver) = self.rti_solver.clone()
+                                && let Ok(csv) = generate_front_window_mesh_csv()
+                            {
+                                self.rti_replay_stop.store(true, Ordering::Relaxed);
+                                let total_links = solver.links.len().max(1);
+                                let (rx, paused, speed, stop) = spawn_home_demo_feed(csv, solver);
+                                self.rti_activity.reset_for_links(total_links);
+                                self.live_rti_rx = Some(rx);
+                                self.live_rti_recon = None;
+                                self.live_rti_ended = false;
+                                self.frozen = false;
+                                self.rti_replay_paused = paused;
+                                self.rti_replay_speed = speed;
+                                self.rti_replay_stop = stop;
+                                self.show_toast("HOME DEMO RESTARTED");
+                            } else {
+                                self.config.freq_view = None;
+                                self.config.scale = ScaleBounds::default();
+                                self.show_help = false;
+                                self.turntable_orbit = false;
+                                self.holo_focus_m = 2.00;
+                                self.camera = self.mode.default_camera();
+                                self.show_toast("VIEW RESET");
+                            }
                         }
                         "?" | "h" | "H" => {
                             self.show_help = !self.show_help;
@@ -1853,6 +1886,79 @@ fn check_headless_parity() -> Result<(), String> {
     Ok(())
 }
 
+fn spawn_home_demo_feed(
+    csv: String,
+    solver: RtiSolver,
+) -> (
+    Receiver<RtiFeedMsg>,
+    Arc<AtomicBool>,
+    Arc<AtomicU32>,
+    Arc<AtomicBool>,
+) {
+    let (tx, rx) = mpsc::sync_channel::<RtiFeedMsg>(4);
+    let replay_paused = Arc::new(AtomicBool::new(false));
+    let replay_speed = Arc::new(AtomicU32::new(2));
+    let replay_stop = Arc::new(AtomicBool::new(false));
+    let bg_paused = replay_paused.clone();
+    let bg_speed = replay_speed.clone();
+    let bg_stop = replay_stop.clone();
+    let total_links = solver.links.len().max(1);
+    thread::spawn(move || {
+        let mut tracker = RtiMeshTracker::new(solver, 5, 2500);
+        let mut counter = 0usize;
+        let mut prev_log_ts_ms: Option<u64> = None;
+        let read = for_each_rti_packet(BufReader::new(csv.as_bytes()), |pkt| {
+            if bg_stop.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            if tracker.push_packet(pkt).is_some() {
+                counter += 1;
+                if tracker.is_calibrated() && counter >= total_links {
+                    counter = 0;
+                    if let Some(recon) = tracker.reconstruct_now(SourceKind::Synthetic)? {
+                        if let Some(cur_ms) = recon.log_ts_ms {
+                            if let Some(prev_ms) = prev_log_ts_ms {
+                                let mut rem = replay_wait_ms(
+                                    prev_ms,
+                                    cur_ms,
+                                    bg_speed.load(Ordering::Relaxed),
+                                );
+                                while rem > 0 {
+                                    if bg_stop.load(Ordering::Relaxed) {
+                                        return Ok(false);
+                                    }
+                                    if bg_paused.load(Ordering::Relaxed) {
+                                        thread::sleep(Duration::from_millis(20));
+                                        continue;
+                                    }
+                                    let slice = rem.min(20);
+                                    thread::sleep(Duration::from_millis(slice));
+                                    rem -= slice;
+                                    rem = rem.min(replay_wait_ms(
+                                        prev_ms,
+                                        cur_ms,
+                                        bg_speed.load(Ordering::Relaxed),
+                                    ));
+                                }
+                            }
+                            prev_log_ts_ms = Some(cur_ms);
+                        }
+                        if tx.send(RtiFeedMsg::Frame(recon)).is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        });
+        if let Err(e) = read {
+            eprintln!("error replaying home demo: {e}");
+        }
+        let _ = tx.send(RtiFeedMsg::Ended);
+    });
+    (rx, replay_paused, replay_speed, replay_stop)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -2079,68 +2185,9 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let (tx, rx) = mpsc::sync_channel::<RtiFeedMsg>(4);
-            let replay_paused = Arc::new(AtomicBool::new(false));
-            let replay_speed = Arc::new(AtomicU32::new(2));
-            let replay_stop = Arc::new(AtomicBool::new(false));
-            let bg_paused = replay_paused.clone();
-            let bg_speed = replay_speed.clone();
-            let bg_stop = replay_stop.clone();
-            let bg_solver = solver.clone();
             let total_links = solver.links.len().max(1);
-            thread::spawn(move || {
-                let mut tracker = RtiMeshTracker::new(bg_solver, 5, 2500);
-                let mut counter = 0usize;
-                let mut prev_log_ts_ms: Option<u64> = None;
-                let read = for_each_rti_packet(BufReader::new(csv.as_bytes()), |pkt| {
-                    if bg_stop.load(Ordering::Relaxed) {
-                        return Ok(false);
-                    }
-                    if tracker.push_packet(pkt).is_some() {
-                        counter += 1;
-                        if tracker.is_calibrated() && counter >= total_links {
-                            counter = 0;
-                            if let Some(recon) = tracker.reconstruct_now(SourceKind::Synthetic)? {
-                                if let Some(cur_ms) = recon.log_ts_ms {
-                                    if let Some(prev_ms) = prev_log_ts_ms {
-                                        let mut rem = replay_wait_ms(
-                                            prev_ms,
-                                            cur_ms,
-                                            bg_speed.load(Ordering::Relaxed),
-                                        );
-                                        while rem > 0 {
-                                            if bg_stop.load(Ordering::Relaxed) {
-                                                return Ok(false);
-                                            }
-                                            if bg_paused.load(Ordering::Relaxed) {
-                                                thread::sleep(Duration::from_millis(20));
-                                                continue;
-                                            }
-                                            let slice = rem.min(20);
-                                            thread::sleep(Duration::from_millis(slice));
-                                            rem -= slice;
-                                            rem = rem.min(replay_wait_ms(
-                                                prev_ms,
-                                                cur_ms,
-                                                bg_speed.load(Ordering::Relaxed),
-                                            ));
-                                        }
-                                    }
-                                    prev_log_ts_ms = Some(cur_ms);
-                                }
-                                if tx.send(RtiFeedMsg::Frame(recon)).is_err() {
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                    }
-                    Ok(true)
-                });
-                if let Err(e) = read {
-                    eprintln!("error replaying home demo: {e}");
-                }
-                let _ = tx.send(RtiFeedMsg::Ended);
-            });
+            let (rx, replay_paused, replay_speed, replay_stop) =
+                spawn_home_demo_feed(csv, solver.clone());
             let mut app = match InstrumentApp::new_offline(tl, ViewMode::Rti3D) {
                 Ok(a) => a,
                 Err(err) => {
@@ -2152,12 +2199,13 @@ fn main() -> ExitCode {
             app.rti_solver = Some(solver);
             app.rti_floorplan = fp;
             app.rti_2d_view = true;
+            app.home_demo_mode = true;
             app.live_rti = Some(SourceKind::Replay);
             app.live_rti_rx = Some(rx);
             app.rti_replay_paused = replay_paused;
             app.rti_replay_speed = replay_speed;
             app.rti_replay_stop = replay_stop;
-            app.show_toast("HOME DEMO · [V] 2D/3D · [X] SPEED · SPACE PAUSE");
+            app.show_toast("HOME DEMO · [V] 2D/3D · [L] BEAMS · [X] SPEED · [R] RESTART");
             let Ok(event_loop) = EventLoop::new() else {
                 eprintln!("error: unable to create native window event loop");
                 return ExitCode::FAILURE;

@@ -801,12 +801,18 @@ impl HomeSession {
 pub mod exports {
     use super::{HomeSession, PickedFile, View, Viewer};
     use seefi_core::case_file::Case;
-    use seefi_core::case_home::HomeCase;
+    use seefi_core::case_home::{
+        CustomWalkPath, HomeCase, export_multi_walkby_csv, sample_dual_walkby_for_floorplan,
+        simulate_multi_walkby,
+    };
     use seefi_core::error::CoreError;
     use seefi_core::fixture::generate_canonical_v1;
     use seefi_core::home_map::{
         HomePreset, activity_events_to_json, home_floorplan_to_json, home_map_plot_bounds,
+        summarize_zone_activity, zone_summary_to_json,
     };
+    use seefi_core::layout::{auto_ring_nodes, plan_layout_with_draws, suggest_node_sequential};
+    use seefi_core::provenance::SourceKind;
     use seefi_core::render::{RenderConfig, render_instrument};
     use seefi_core::sha256::sha256_hex;
     use std::cell::RefCell;
@@ -1537,6 +1543,193 @@ pub mod exports {
                 fp.nodes.len(),
                 fp.zones.len(),
                 fp.walls.len()
+            ))
+        })
+    }
+
+    /// Replace sensor nodes with an evenly spaced perimeter ring of `count` nodes (4..=32).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_auto_ring(count: u32) -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            h.floorplan.nodes = auto_ring_nodes(h.floorplan.room, count as usize);
+            h.selected_node_id = None;
+            h.invalidate_layout();
+            Ok(format!(
+                "placed {} evenly spaced perimeter sensors",
+                h.floorplan.nodes.len()
+            ))
+        })
+    }
+
+    /// Single-threaded, WASM-safe search for one extra sensor maximizing mean room coverage.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_suggest_node() -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            if h.floorplan.nodes.len() >= 32 {
+                return Err(CoreError::Format(
+                    "a floorplan can have at most 32 nodes".to_owned(),
+                ));
+            }
+            let base = plan_layout_with_draws(h.floorplan.room, &h.floorplan.nodes, 0.5, 4)?;
+            let before = base.mean_found() * 100.0;
+            let (node, improved) = suggest_node_sequential(&base, 0.5, 4, 1.0)?;
+            let after = improved.mean_found() * 100.0;
+            let id = node.id;
+            let (x, y) = (node.x_m, node.y_m);
+            h.floorplan.nodes.push(node);
+            h.coverage = Some(improved);
+            h.show_coverage = true;
+            h.selected_node_id = Some(id);
+            h.total_links = h.floorplan.nodes.len() * h.floorplan.nodes.len().saturating_sub(1) / 2;
+            Ok(format!(
+                "placed N{id} at ({x:.1}, {y:.1}) m (coverage {before:.0}% -> {after:.0}%)"
+            ))
+        })
+    }
+
+    /// Write per-zone activity summary JSON into `p.text`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_zone_summary_json() -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            Ok(zone_summary_to_json(&summarize_zone_activity(
+                &h.floorplan,
+                &h.activity,
+            )))
+        })
+    }
+
+    /// Format hovered meter coordinates and zone name for the live HUD pill.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_hover_info(px: f32, py: f32, width: u32, height: u32) -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let Some((xm, ym)) = b.to_room_xy(px, py) else {
+                return Ok(String::new());
+            };
+            let zone = h.floorplan.zone_name_at(xm, ym);
+            Ok(format!("({xm:.2}, {ym:.2}) m · {zone}"))
+        })
+    }
+
+    /// Simulate 1–4 queued walk-by paths passed via `p.input`:
+    /// line 1: `"W,H"`, each subsequent line: `"speed,delay,lighter;x0,y0;x1,y1;..."`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_simulate_multi_walkby() -> u32 {
+        run(|p| {
+            let raw = String::from_utf8(std::mem::take(&mut p.input))
+                .map_err(|_| CoreError::Format("paths are not UTF-8".to_owned()))?;
+            let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+            let dims = lines
+                .next()
+                .ok_or_else(|| CoreError::Format("missing canvas dimensions".to_owned()))?;
+            let mut dit = dims.split(',');
+            let width: u32 = dit
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| CoreError::Format("bad canvas width".to_owned()))?;
+            let height: u32 = dit
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| CoreError::Format("bad canvas height".to_owned()))?;
+            let h = home(p)?;
+            let b = home_map_plot_bounds(&h.floorplan, width, height);
+            let mut paths = Vec::new();
+            for line in lines {
+                let mut segs = line.split(';').filter(|s| !s.trim().is_empty());
+                let meta = segs
+                    .next()
+                    .ok_or_else(|| CoreError::Format("missing path metadata".to_owned()))?;
+                let mut mit = meta.split(',');
+                let speed_mps: f32 = mit
+                    .next()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(1.4);
+                let start_delay_s: f32 = mit
+                    .next()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0.0);
+                let lighter_profile = mit.next().is_some_and(|s| s.trim() == "1");
+                let mut waypoints = Vec::new();
+                for pair in segs {
+                    let mut pit = pair.split(',');
+                    let px: f32 = pit
+                        .next()
+                        .and_then(|s| s.trim().parse().ok())
+                        .ok_or_else(|| CoreError::Format("bad waypoint x".to_owned()))?;
+                    let py: f32 = pit
+                        .next()
+                        .and_then(|s| s.trim().parse().ok())
+                        .ok_or_else(|| CoreError::Format("bad waypoint y".to_owned()))?;
+                    if let Some(xy) = b.to_room_xy(px, py) {
+                        waypoints.push(xy);
+                    }
+                }
+                if waypoints.len() >= 2 {
+                    paths.push(CustomWalkPath {
+                        waypoints,
+                        speed_mps,
+                        start_delay_s,
+                        lighter_profile,
+                    });
+                }
+            }
+            let sc = simulate_multi_walkby(&h.floorplan, &paths)?;
+            let csv = export_multi_walkby_csv(&h.floorplan, &paths)?;
+            let first_ms = sc.frames.first().and_then(|f| f.log_ts_ms).unwrap_or(0);
+            let last_ms = sc
+                .frames
+                .last()
+                .and_then(|f| f.log_ts_ms)
+                .unwrap_or(first_ms + 1_000)
+                .max(first_ms + 1_000);
+            let n_frames = sc.frames.len();
+            h.frames = sc.frames;
+            h.offline_nodes = sc.offline_nodes;
+            h.activity = sc.activity;
+            h.total_links = sc.total_links;
+            h.source = SourceKind::Synthetic;
+            h.span_ms = (first_ms, last_ms);
+            h.at_ms = first_ms + (last_ms - first_ms) / 3;
+            h.case = None;
+            h.last_sim_csv = Some(csv);
+            Ok(format!(
+                "simulated {n_frames} synthetic frames across {} path(s)",
+                paths.len()
+            ))
+        })
+    }
+
+    /// Run a scaled 2-shadow sample walk-by across the active floorplan.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_home_load_sample_walkby() -> u32 {
+        run(|p| {
+            let h = home(p)?;
+            let paths = sample_dual_walkby_for_floorplan(&h.floorplan);
+            let sc = simulate_multi_walkby(&h.floorplan, &paths)?;
+            let csv = export_multi_walkby_csv(&h.floorplan, &paths)?;
+            let first_ms = sc.frames.first().and_then(|f| f.log_ts_ms).unwrap_or(0);
+            let last_ms = sc
+                .frames
+                .last()
+                .and_then(|f| f.log_ts_ms)
+                .unwrap_or(first_ms + 1_000)
+                .max(first_ms + 1_000);
+            h.frames = sc.frames;
+            h.offline_nodes = sc.offline_nodes;
+            h.activity = sc.activity;
+            h.total_links = sc.total_links;
+            h.source = SourceKind::Synthetic;
+            h.span_ms = (first_ms, last_ms);
+            h.at_ms = first_ms + (last_ms - first_ms) / 3;
+            h.case = None;
+            h.last_sim_csv = Some(csv);
+            Ok(format!(
+                "simulated 2-shadow walk-by scaled to {:.1} x {:.1} m",
+                h.floorplan.room.width_m, h.floorplan.room.depth_m
             ))
         })
     }

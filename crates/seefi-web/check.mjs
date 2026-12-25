@@ -90,4 +90,19 @@ assert.match(text(), /simulated/);
 assert.equal(core.seefi_home_draw(800, 600, 0), 1, text());
 assert.equal(core.seefi_home_export_sim_csv(), 1, text());
 assert.match(text(), /ts_ms,tx_id,rx_id,rssi_dbm/);
-console.log(`PASS: browser viewer matches reference (${REFERENCE}), imports nothing, and Home Studio + Case 002 + Walk-By Sim work`);
+
+// Wave 49 studio exports: auto-ring, suggest-node, zone summary, hover info, multi-path & 2-shadow sample
+assert.equal(core.seefi_home_auto_ring(8), 1, text());
+assert.match(text(), /8/);
+assert.equal(core.seefi_home_suggest_node(), 1, text());
+assert.match(text(), /coverage/);
+assert.equal(core.seefi_home_hover_info(400, 300, 800, 600), 1, text());
+assert.match(text(), /m · /);
+assert.equal(core.seefi_home_load_sample_walkby(), 1, text());
+assert.match(text(), /2-shadow/);
+assert.equal(core.seefi_home_zone_summary_json(), 1, text());
+assert.match(text(), /"visits"/);
+putStr("800,600\n1.5,0.0,1;240,260;400,300;540,340\n0.9,2.0,0;560,260;400,320;260,340");
+assert.equal(core.seefi_home_simulate_multi_walkby(), 1, text());
+assert.match(text(), /2 path/);
+console.log(`PASS: browser viewer matches reference (${REFERENCE}), imports nothing, and Home Studio 2.0 + Case 002 + Multi Walk-By Sim work`);

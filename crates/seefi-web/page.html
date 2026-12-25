@@ -58,6 +58,11 @@ canvas { position:absolute; inset:0; width:100%; height:100%; display:block; tou
 .toolGrid button { font-size:12px; min-height:32px; padding:0 6px; }
 .hint { margin:0; font-size:12px; color:var(--muted); }
 #dimsSummary { font-size:12px; color:var(--cyan); font-variant-numeric:tabular-nums; }
+#hoverHud { position:absolute; left:12px; bottom:36px; padding:4px 9px; border-radius:6px; background:rgba(11,17,26,0.86); border:1px solid #36455a; color:#ddd9d0; font:12px/1.25 ui-monospace, Consolas, monospace; pointer-events:none; }
+.roomPills { display:flex; flex-wrap:wrap; gap:5px; }
+.roomPill { font-size:11px; padding:3px 7px; border-radius:5px; border:1px solid #2e3b4c; background:#141920; color:#ddd9d0; }
+.roomPill.blind { border-color:#5a6476; color:#9ea6b2; }
+.roomPill.active { border-color:var(--cyan); color:var(--cyan); }
 .controls { border-top:1px solid var(--line); }
 .controls label { flex:1 1 180px; display:flex; align-items:center; gap:10px; }
 #time { flex:1; min-width:80px; height:36px; accent-color:var(--amber); }
@@ -101,6 +106,7 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
 <div id="workspace">
   <main>
     <canvas id="view" tabindex="0" role="img" aria-label="Radio spectrum or home floorplan view. The Description section has text details."></canvas>
+    <div id="hoverHud" hidden></div>
   </main>
   <aside id="homeDock" aria-label="Home Floorplan Studio" hidden>
     <section class="card">
@@ -135,8 +141,15 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
       </div>
       <p id="toolHint" class="hint">Play Case 002, drag the scrubber, or pick a drawing tool above.</p>
 
-      <div id="panelSensors" class="row" hidden>
-        <button id="delNode" type="button">Remove selected node</button>
+      <div id="panelSensors" hidden style="display:flex;flex-direction:column;gap:6px">
+        <div class="row">
+          <button id="ring8" type="button">Auto-ring 8</button>
+          <button id="ring12" type="button">Auto-ring 12</button>
+        </div>
+        <div class="row">
+          <button id="suggestNode" type="button" class="primary" style="flex:1">Suggest best spot</button>
+          <button id="delNode" type="button">Remove</button>
+        </div>
       </div>
 
       <div id="panelZone" hidden style="display:flex;flex-direction:column;gap:6px">
@@ -170,10 +183,18 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
           <label style="flex:1">Speed <input id="walkSpeed" type="range" min="0.6" max="2.5" step="0.1" value="1.4" style="flex:1;accent-color:var(--amber)"><output id="walkSpeedOut">1.4 m/s</output></label>
         </div>
         <div class="row">
-          <button id="runWalk" type="button" class="primary" style="flex:1">Run Walk-By</button>
-          <button id="clearWalk" type="button">Clear</button>
+          <label>Start delay (s) <input id="walkDelay" type="number" min="0" max="15" step="0.5" value="0"></label>
+          <button id="queueWalk" type="button">+ Queue path</button>
         </div>
-        <button id="exportSimCsv" type="button">Save simulated .csv</button>
+        <div id="queuedInfo" class="hint">0 path(s) queued</div>
+        <div class="row">
+          <button id="runWalk" type="button" class="primary" style="flex:1">Run Walk-By</button>
+          <button id="sampleWalk" type="button">2-shadow sample</button>
+        </div>
+        <div class="row">
+          <button id="clearWalk" type="button" style="flex:1">Clear paths</button>
+          <button id="exportSimCsv" type="button" style="flex:1">Save .csv</button>
+        </div>
       </div>
     </section>
 
@@ -182,6 +203,7 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
       <div class="row">
         <button id="linksToggle" type="button" aria-pressed="true">RF Beams</button>
         <button id="covToggle" type="button" aria-pressed="false">Coverage</button>
+        <button id="exportPng" type="button">Save PNG</button>
         <button id="exportRoom" type="button">Save room.json</button>
       </div>
       <div class="row">
@@ -191,8 +213,13 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
       </div>
     </section>
 
+    <section class="card">
+      <h3>4. Room Summary</h3>
+      <div id="roomSummary" class="roomPills"><span class="hint">No replay active yet.</span></div>
+    </section>
+
     <section class="card" id="eventsPanel">
-      <h3>4. Activity Log</h3>
+      <h3>5. Activity Log</h3>
       <p class="hint">Click an event to jump. Notes stay local in this tab.</p>
       <div id="eventList"></div>
     </section>
@@ -235,7 +262,8 @@ const overlayCanvas = document.createElement("canvas"), overlayPen = overlayCanv
 let core, mode = 0, mono = 0, playing = false, queued = false, last = 0, at = 0, open = false;
 let inCase = false, inHomeCase = false, target = null, pressed = null;
 let homeOpen = false, coverageOn = false, linksOn = true, tool = "view", dragNodeId = -1;
-let dragStart = null, dragCur = null, scalePts = [], walkPts = [];
+let dragStart = null, dragCur = null, scalePts = [], walkPts = [], queuedPaths = [];
+const PATH_COLORS = ["#e8b04b", "#46c8e2", "#4dd08a", "#e06a6a"];
 let diagramBitmap = null, diagramOpacity = 0.55;
 let playSpeed = 1;
 const notes = new Map();
@@ -306,16 +334,19 @@ function drawToolOverlay() {
       pen.beginPath(); pen.moveTo(scalePts[0][0], scalePts[0][1]); pen.lineTo(scalePts[1][0], scalePts[1][1]); pen.stroke();
     }
   }
-  if (tool === "walk" && walkPts.length) {
-    pen.strokeStyle = "#e8b04b"; pen.fillStyle = "#e8b04b"; pen.lineWidth = 2.5;
-    pen.beginPath();
-    walkPts.forEach(([x, y], i) => i ? pen.lineTo(x, y) : pen.moveTo(x, y));
-    pen.stroke();
-    walkPts.forEach(([x, y], i) => {
-      pen.beginPath(); pen.arc(x, y, 6, 0, Math.PI * 2); pen.fill();
-      pen.fillStyle = "#14171b"; pen.font = "bold 9px system-ui"; pen.textAlign = "center"; pen.textBaseline = "middle";
-      pen.fillText(String(i + 1), x, y + 0.5);
-      pen.fillStyle = "#e8b04b";
+  if (tool === "walk") {
+    const allPaths = [...queuedPaths, ...(walkPts.length ? [{ pts: walkPts, color: PATH_COLORS[queuedPaths.length % PATH_COLORS.length] }] : [])];
+    allPaths.forEach(p => {
+      pen.strokeStyle = p.color; pen.fillStyle = p.color; pen.lineWidth = 2.5;
+      pen.beginPath();
+      p.pts.forEach(([x, y], i) => i ? pen.lineTo(x, y) : pen.moveTo(x, y));
+      pen.stroke();
+      p.pts.forEach(([x, y], i) => {
+        pen.beginPath(); pen.arc(x, y, 6, 0, Math.PI * 2); pen.fill();
+        pen.fillStyle = "#14171b"; pen.font = "bold 9px system-ui"; pen.textAlign = "center"; pen.textBaseline = "middle";
+        pen.fillText(String(i + 1), x, y + 0.5);
+        pen.fillStyle = p.color;
+      });
     });
   }
   pen.restore();
@@ -385,6 +416,21 @@ function tick(now) {
 }
 function renderEvents() {
   if (mode !== 2 || !homeOpen) return;
+  if (core.seefi_home_zone_summary_json()) {
+    let summary = [];
+    try { summary = JSON.parse(text()); } catch { summary = []; }
+    const box = $("roomSummary");
+    box.replaceChildren(...summary.map(r => {
+      const span = document.createElement("span");
+      span.className = "roomPill" + (r.outside_ring ? " blind" : r.visits > 0 ? " active" : "");
+      span.textContent = r.outside_ring
+        ? `${r.zone}: blind`
+        : r.visits > 0
+          ? `${r.zone}: ${r.visits}x (${r.dwell_s.toFixed(0)}s)`
+          : `${r.zone}: quiet`;
+      return span;
+    }));
+  }
   if (!core.seefi_home_events_json()) return;
   let list = [];
   try { list = JSON.parse(text()); } catch { list = []; }
@@ -533,6 +579,7 @@ function setMode(m) {
   $("homemap").setAttribute("aria-pressed", m === 2);
   $("homeDock").hidden = m !== 2;
   $("workspace").classList.toggle("studio", m === 2);
+  $("hoverHud").hidden = true;
   if (m === 2) {
     if (!homeOpen) { guard(() => core.seefi_home_open_preset(+$("preset").value)); homeOpen = true; }
     syncSliderBounds(); syncDims(); renderEvents();
@@ -651,6 +698,23 @@ $("delNode").onclick = () => {
   if (guard(() => core.seefi_home_remove_selected_node())) { syncDims(); say(text()); redraw(); }
   else say(text(), true);
 };
+$("ring8").onclick = () => {
+  if (guard(() => core.seefi_home_auto_ring(8))) { coverageOn = false; $("covToggle").setAttribute("aria-pressed", false); syncDims(); say(text()); redraw(); }
+  else say(text(), true);
+};
+$("ring12").onclick = () => {
+  if (guard(() => core.seefi_home_auto_ring(12))) { coverageOn = false; $("covToggle").setAttribute("aria-pressed", false); syncDims(); say(text()); redraw(); }
+  else say(text(), true);
+};
+$("suggestNode").onclick = () => {
+  say("Searching walls for the best extra sensor spot…");
+  setTimeout(() => {
+    if (guard(() => core.seefi_home_suggest_node())) {
+      coverageOn = true; $("covToggle").setAttribute("aria-pressed", true);
+      syncDims(); say(text()); redraw();
+    } else say(text(), true);
+  }, 10);
+};
 $("undoZone").onclick = () => {
   if (guard(() => core.seefi_home_undo_zone())) { syncDims(); say(text()); redraw(); }
   else say(text(), true);
@@ -667,17 +731,54 @@ $("applyScale").onclick = () => {
     scalePts = []; syncDims(); say(text()); redraw();
   } else say(text(), true);
 };
+function syncQueuedInfo() {
+  $("queuedInfo").textContent = `${queuedPaths.length} path(s) queued` + (walkPts.length >= 2 ? ` + 1 draft (${walkPts.length} pts)` : "");
+}
 $("walkSpeed").oninput = e => { $("walkSpeedOut").textContent = (+e.target.value).toFixed(1) + " m/s"; };
-$("clearWalk").onclick = () => { walkPts = []; redraw(); };
+$("queueWalk").onclick = () => {
+  if (queuedPaths.length >= 4) return say("At most 4 simultaneous paths are supported.", true);
+  if (walkPts.length < 2) return say("Click at least 2 waypoints before queuing a path.", true);
+  queuedPaths.push({
+    pts: walkPts.slice(),
+    speed: +$("walkSpeed").value || 1.4,
+    delay: +$("walkDelay").value || 0,
+    lighter: +$("walkProfile").value,
+    color: PATH_COLORS[queuedPaths.length % PATH_COLORS.length]
+  });
+  walkPts = []; syncQueuedInfo(); say("Queued path #" + queuedPaths.length + ". Draw another or press Run Walk-By."); redraw();
+};
+$("clearWalk").onclick = () => { walkPts = []; queuedPaths = []; syncQueuedInfo(); redraw(); };
+$("sampleWalk").onclick = () => {
+  say("Running 2-shadow sample walk-by scaled to your floorplan…");
+  setTimeout(() => {
+    if (guard(() => core.seefi_home_load_sample_walkby())) {
+      inHomeCase = false; $("case").hidden = true; walkPts = []; queuedPaths = []; syncQueuedInfo();
+      syncSliderBounds(); renderEvents();
+      say(text() + " (synthetic — press Play to replay).");
+      seek(startMs()); setPlaying(true);
+    } else say(text(), true);
+  }, 10);
+};
 $("runWalk").onclick = () => {
-  if (walkPts.length < 2) return say("Click at least 2 waypoints on your floorplan first.", true);
-  const speed = +$("walkSpeed").value || 1.4;
-  const lighter = +$("walkProfile").value;
-  const payload = canvas.width + "," + canvas.height + ";" + walkPts.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)).join(";");
-  putInputStr(payload);
+  const list = queuedPaths.slice();
+  if (walkPts.length >= 2 && list.length < 4) {
+    list.push({
+      pts: walkPts.slice(),
+      speed: +$("walkSpeed").value || 1.4,
+      delay: +$("walkDelay").value || 0,
+      lighter: +$("walkProfile").value,
+      color: PATH_COLORS[list.length % PATH_COLORS.length]
+    });
+  }
+  if (!list.length) return say("Click at least 2 waypoints or click 2-shadow sample first.", true);
+  const lines = [canvas.width + "," + canvas.height];
+  for (const p of list) {
+    lines.push(`${p.speed.toFixed(2)},${p.delay.toFixed(2)},${p.lighter};` + p.pts.map(([x, y]) => x.toFixed(1) + "," + y.toFixed(1)).join(";"));
+  }
+  putInputStr(lines.join("\n"));
   say("Running Wilson–Patwari RTI physics in WebAssembly…");
   setTimeout(() => {
-    if (guard(() => core.seefi_home_simulate_walkby(speed, lighter))) {
+    if (guard(() => core.seefi_home_simulate_multi_walkby())) {
       inHomeCase = false; $("case").hidden = true;
       syncSliderBounds(); renderEvents();
       say(text() + " (synthetic — press Play to replay).");
@@ -685,6 +786,16 @@ $("runWalk").onclick = () => {
       setPlaying(true);
     } else say(text(), true);
   }, 10);
+};
+$("exportPng").onclick = () => {
+  canvas.toBlob(blob => {
+    if (!blob) return say("Could not export PNG from canvas.", true);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = "seefi-home-map.png"; a.click();
+    URL.revokeObjectURL(url);
+    say("Saved seefi-home-map.png locally.");
+  }, "image/png");
 };
 $("exportSimCsv").onclick = () => {
   if (!guard(() => core.seefi_home_export_sim_csv())) return say(text(), true);
@@ -750,6 +861,14 @@ canvas.onpointermove = e => {
   }
   if (!was) {
     if (e.pointerType === "mouse" && mode === 0) { core.seefi_cursor(share(e.clientX) * canvas.width, canvas.width); redraw(); }
+    if (e.pointerType === "mouse" && mode === 2 && homeOpen) {
+      const px = share(e.clientX) * canvas.width, py = shareY(e.clientY) * canvas.height;
+      if (core.seefi_home_hover_info(px, py, canvas.width, canvas.height)) {
+        const info = text();
+        $("hoverHud").textContent = info;
+        $("hoverHud").hidden = !info;
+      }
+    }
     return;
   }
   const now = [e.clientX, e.clientY];
@@ -795,9 +914,10 @@ canvas.onpointerup = e => {
     redraw(); return;
   }
   if (mode === 2 && tool === "walk") {
-    if (walkPts.length >= 16) return say("Maximum 16 waypoints reached. Click Run Walk-By or Clear.", true);
+    if (walkPts.length >= 16) return say("Maximum 16 waypoints reached. Queue path or press Run Walk-By.", true);
     walkPts.push([px, py]);
-    say(walkPts.length + " waypoint(s) placed. Click Run Walk-By when ready.");
+    syncQueuedInfo();
+    say(walkPts.length + " waypoint(s) placed. Click Run Walk-By or + Queue path.");
     redraw(); return;
   }
   if (mode === 2 && inHomeCase) {
@@ -809,7 +929,10 @@ canvas.onpointerup = e => {
   move_on(() => core.seefi_case_tap(px, py, canvas.width, canvas.height), false);
 };
 canvas.onpointercancel = e => { fingers.delete(e.pointerId); dragNodeId = -1; dragStart = dragCur = null; };
-canvas.onpointerleave = () => { if (core && !fingers.size && mode === 0) { core.seefi_cursor(-1, canvas.width); redraw(); } };
+canvas.onpointerleave = () => {
+  $("hoverHud").hidden = true;
+  if (core && !fingers.size && mode === 0) { core.seefi_cursor(-1, canvas.width); redraw(); }
+};
 canvas.addEventListener("wheel", e => { e.preventDefault(); if (core) zoom(Math.exp(Math.sign(e.deltaY) * 0.2), across(e.clientX)); }, { passive: false });
 
 let dragging = 0;
