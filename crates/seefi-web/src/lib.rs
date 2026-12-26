@@ -4,6 +4,8 @@
 //! functions in [`exports`] make it available to the page in `page.html`. Nothing here can reach
 //! the network or the disk: the page hands over the bytes of files the user picked.
 
+mod case_rows;
+
 use seefi_core::case_file::Case;
 use seefi_core::case_home::{
     HomeCase, export_custom_walkby_csv, generate_busy_evening_scenario, simulate_custom_walkby,
@@ -836,8 +838,15 @@ pub mod exports {
     use seefi_core::sha256::sha256_hex;
     use std::cell::RefCell;
 
+    struct Bookmark {
+        ms: u64,
+        span: (u64, u64),
+        cursor: Option<u64>,
+    }
+
     #[derive(Default)]
     struct Page {
+        bookmark: Option<Bookmark>,
         input: Vec<u8>,
         files: Vec<PickedFile>,
         viewer: Option<Viewer>,
@@ -903,6 +912,8 @@ pub mod exports {
             let files = std::mem::take(&mut p.files);
             let viewer = Viewer::open(&files)?;
             let text = viewer.describe();
+            p.bookmark = None;
+            p.case = None;
             p.viewer = Some(viewer);
             Ok(text)
         })
@@ -914,6 +925,8 @@ pub mod exports {
         run(|p| {
             let viewer = Viewer::example()?;
             let text = viewer.describe();
+            p.bookmark = None;
+            p.case = None;
             p.viewer = Some(viewer);
             Ok(text)
         })
@@ -932,6 +945,9 @@ pub mod exports {
                 return 0;
             };
             let remark = f(case, viewer);
+            if remark.is_none() {
+                p.bookmark = None;
+            }
             p.text = remark.map_or_else(|| told(case), str::to_owned);
             2 - u32::from(remark.is_some())
         })
@@ -943,6 +959,7 @@ pub mod exports {
         run(|p| {
             let (viewer, case) = Viewer::case()?;
             let text = told(&case);
+            p.bookmark = None;
             p.viewer = Some(viewer);
             p.case = Some(case);
             Ok(text)
@@ -985,6 +1002,89 @@ pub mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn seefi_case_until_ms() -> f64 {
         PAGE.with_borrow(|p| p.case.as_ref().map_or(0.0, |c| c.scene().until_ms as f64))
+    }
+
+    /// List the visible rows of the synthetic case in time order.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_case_rows() -> u32 {
+        run(|p| {
+            let until = p
+                .case
+                .as_ref()
+                .ok_or_else(|| CoreError::Format("Open Case 001 first".into()))?
+                .scene()
+                .until_ms;
+            let rows = super::case_rows::rows(&viewer(p)?.timeline, until, 0);
+            Ok(rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        r.ms,
+                        u8::from(r.changed),
+                        r.gap_until.unwrap_or_default(),
+                        r.label,
+                        r.detail
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        })
+    }
+
+    /// Inspect a sweep and bin (zero selects its peak). With submit, try
+    /// the same cell as a tap, without revealing its identity in advance.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_case_cell(index: u32, bin: u32, submit: u32) -> u32 {
+        let point = PAGE.with_borrow_mut(|p| {
+            let scene = p.case.as_ref()?.scene();
+            if bin as usize > super::case_rows::MAX_BINS
+                || (submit != 0 && !scene.buttons.is_empty())
+            {
+                return None;
+            }
+            let until = scene.until_ms;
+            let v = p.viewer.as_mut()?;
+            let rows = super::case_rows::rows(&v.timeline, until, bin as usize);
+            let row = rows.get(index as usize)?;
+            if submit != 0 && row.hz.is_none() && row.gap_until.is_none() {
+                return None;
+            }
+            if submit == 0 {
+                p.bookmark.get_or_insert(Bookmark {
+                    ms: v.at_ms,
+                    span: v.view,
+                    cursor: v.cursor_hz,
+                });
+                v.view = (v.full.low().as_hz(), v.full.high().as_hz());
+                v.cursor_hz = row.hz;
+                v.seek(row.gap_until.unwrap_or(row.ms));
+                p.text = format!("{}. {}", row.label, row.detail);
+            }
+            Some((row.ms, row.hz))
+        });
+        match point {
+            None => 0,
+            Some((ms, Some(hz))) if submit != 0 => play(|case, _| case.tap(case.who(hz, ms))),
+            Some((_, None)) if submit != 0 => {
+                play(|case, _| case.tap(seefi_core::case_file::Suspect::Gap))
+            }
+            Some(_) => 1,
+        }
+    }
+
+    /// Return to the time, zoom and cursor before the first inspection.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_case_return() -> f64 {
+        PAGE.with_borrow_mut(|p| {
+            if let (Some(mark), Some(v)) = (p.bookmark.take(), &mut p.viewer) {
+                v.seek(mark.ms);
+                v.view = mark.span;
+                v.cursor_hz = mark.cursor;
+                return mark.ms as f64;
+            }
+            -1.0
+        })
     }
 
     /// Text description of the open recording.

@@ -33,6 +33,10 @@ input[type="text"] { width:100%; padding:0 8px; }
 #case h2 { margin:0 0 4px; font-size:12px; letter-spacing:.08em; color:var(--amber); font-weight:600; }
 #case p { margin:0 0 4px; max-width:68ch; font-size:15px; }
 #remark { color:var(--amber); min-height:1.3em; font-weight:600; }
+#rows { grid-column:1 / -1; padding:6px 0 0; margin-top:8px; }
+#rows select { max-width:100%; }
+#rows .group { margin:6px 0; }
+#rowInfo { font-variant-numeric:tabular-nums; }
 #choices { display:flex; flex-wrap:wrap; gap:8px; }
 #choices button:first-child:not(.quiet) { border-color:var(--amber); }
 .quiet { border-color:transparent; background:none; color:var(--muted); text-decoration:underline; padding-left:0; }
@@ -102,6 +106,24 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
   <div id="story" aria-live="polite" tabindex="-1"></div>
   <p id="remark" role="status"></p>
   <div id="choices"></div>
+  <details id="rows" hidden>
+    <summary>Explore the waterfall by time</summary>
+    <p id="rowCount"></p>
+    <p>Changes mark a shift of at least 10 percentage points in bins at or above -75 dBFS, or a break in coverage.</p>
+    <div class="group">
+      <button id="priorRow" type="button">Previous change</button>
+      <button id="nextRow" type="button">Next change</button>
+      <button id="currentRow" type="button">Find current time</button>
+    </div>
+    <div class="group">
+      <select id="sweeps" aria-label="Sweep or gap"></select>
+      <label>Bin (0 for peak) <input type="number" id="bin" min="0" max="704" step="1" value="0"></label>
+      <button id="inspectRow" type="button">Show on waterfall</button>
+      <button id="tryRow" type="button">Try this cell</button>
+      <button id="restoreRow" type="button" disabled>Return to view</button>
+    </div>
+    <p id="rowInfo" role="status"></p>
+  </details>
 </section>
 <div id="workspace">
   <main>
@@ -248,6 +270,7 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
     <dt>↑ ↓</dt><dd>Later or earlier, or tilt the 3D view</dd>
     <dt>+ − 0</dt><dd>Zoom in, zoom out, show all</dd>
     <dt>1 2 3 M</dt><dd>Waterfall, 3D, Home Map, monochrome</dd>
+    <dt>C</dt><dd>In Movie night, move from the waterfall to its current sweep or gap</dd>
     <dt>Space</dt><dd>Play or pause</dd>
     <dt>?</dt><dd>This help</dd>
   </dl>
@@ -533,10 +556,78 @@ function busyEvening() {
     setPlaying(true);
   });
 }
+let sweeps = [], mayTry = false;
+function listSweeps() {
+  $("rows").hidden = !inCase || mode !== 0;
+  if ($("rows").hidden || !guard(() => core.seefi_case_rows())) return;
+  sweeps = text().split("\n").map(line => {
+    const [ms, flag, gapUntil, label, info] = line.split("\t");
+    return { ms: Number(ms), gapUntil: Number(gapUntil), changed: flag === "1", label, info };
+  });
+  $("rowCount").textContent = "Synthetic, uncalibrated. " + sweeps.length + " entries through " +
+    core.seefi_case_until_ms() + " ms, including gaps when present.";
+  $("sweeps").replaceChildren(...sweeps.map(row => new Option(row.label)));
+  $("restoreRow").disabled = true;
+  $("bin").value = 0;
+  findSweep();
+}
+function findSweep() {
+  const index = sweeps.findLastIndex(row => row.ms <= at);
+  selectSweep(Math.max(index, 0));
+}
+function selectSweep(index) {
+  const row = sweeps[index];
+  if (!row) return;
+  $("sweeps").selectedIndex = index;
+  $("bin").value = 0;
+  $("rowInfo").textContent = row.label + ". " + row.info;
+  const gap = row.gapUntil > 0;
+  $("tryRow").disabled = !mayTry;
+  $("tryRow").textContent = gap ? "Try this gap" : "Try this cell";
+  $("bin").disabled = gap;
+}
+function changeSweep(direction) {
+  const i = $("sweeps").selectedIndex;
+  for (let j = i + direction; j >= 0 && j < sweeps.length; j += direction) {
+    if (sweeps[j].changed) { selectSweep(j); return; }
+  }
+  $("rowInfo").textContent = direction < 0 ? "No earlier changes in this scene." : "No later changes in this scene.";
+}
+function inspectSweep(submit) {
+  const bin = $("bin");
+  if (!bin.disabled && (!bin.reportValidity() || bin.value === "")) { bin.focus(); return; }
+  const index = $("sweeps").selectedIndex;
+  const call = () => core.seefi_case_cell(index, Number(bin.value), Number(submit));
+  if (submit) { move_on(call, false); return; }
+  if (guard(call)) {
+    setPlaying(false);
+    $("rowInfo").textContent = text();
+    $("restoreRow").disabled = false;
+    seek(sweeps[index].gapUntil || sweeps[index].ms);
+    canvas.focus();
+  }
+}
+$("sweeps").onchange = () => selectSweep($("sweeps").selectedIndex);
+$("priorRow").onclick = () => changeSweep(-1);
+$("nextRow").onclick = () => changeSweep(1);
+$("currentRow").onclick = findSweep;
+$("inspectRow").onclick = () => inspectSweep(false);
+$("tryRow").onclick = () => inspectSweep(true);
+$("restoreRow").onclick = () => {
+  const ms = core.seefi_case_return();
+  if (ms < 0) return;
+  setPlaying(false);
+  seek(ms);
+  findSweep();
+  $("restoreRow").disabled = true;
+  $("sweeps").focus();
+};
+
 function scene(told, isHome) {
+  $("rows").hidden = isHome || mode !== 0;
   const [buttons, ...lines] = told.split("\n");
   setPlaying(false);
-  if (!buttons && !isHome && mode === 1) setMode(0);
+  if (!isHome && mode !== 0) setMode(0);
   $("story").replaceChildren(...lines.map(line => Object.assign(document.createElement("p"), { textContent: line })));
   $("remark").textContent = "";
   const add = (label, work, quiet) => {
@@ -551,6 +642,8 @@ function scene(told, isHome) {
     : [add("I give up, show me", () => move_on(giveUpFn, isHome), true)]));
   if (isHome) seek(core.seefi_home_case_at_ms());
   else {
+    mayTry = !buttons;
+    listSweeps();
     target = core.seefi_case_until_ms();
     if (matchMedia("(prefers-reduced-motion: reduce)").matches || target <= at) { seek(target); target = null; }
     else { last = performance.now(); requestAnimationFrame(roll); }
@@ -574,6 +667,7 @@ function move_on(work, isHome) {
 }
 function setMode(m) {
   mode = m;
+  $("rows").hidden = !inCase || m !== 0;
   $("flat").setAttribute("aria-pressed", m === 0);
   $("land").setAttribute("aria-pressed", m === 1);
   $("homemap").setAttribute("aria-pressed", m === 2);
@@ -814,6 +908,13 @@ addEventListener("keydown", e => {
   if ((inCase || inHomeCase) && e.key === " ") return;
   const inControl = e.target.closest("button, input, summary, pre");
   if (inControl && (e.key === " " || e.key.startsWith("Arrow"))) return;
+  if (inCase && mode === 0 && e.target === canvas && (e.key === "c" || e.key === "C")) {
+    e.preventDefault();
+    $("rows").open = true;
+    findSweep();
+    $("sweeps").focus();
+    return;
+  }
   const step = 500;
   const keys = {
     "ArrowLeft": () => move(mode === 1 ? -0.06 : 0.1, 0), "ArrowRight": () => move(mode === 1 ? 0.06 : -0.1, 0),
