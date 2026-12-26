@@ -399,6 +399,11 @@ Every parser below is pure Rust (zero external crates), enforces byte/element ca
 | RTI mesh CSV / NDJSON | `rti_ingest.rs` | `seefi room-replay`, `seefi-ui --live-rti`, browser viewer | Tested on UWB/Utah/Antwerp & synthetic |
 | SigMF, HackRF Sweep CSV, RTL-Power CSV | `sigmf.rs`, `hackrf_sweep.rs`, `rtl_power.rs` | `seefi`, `seefi-ui`, browser viewer | Parity verified (`e1ded22363751f46`) |
 
+The NPZ reader requires one timestamp per frame when a clock is present.
+Integer microsecond and millisecond clocks retain single-tick differences above
+2^53. A conversion that exceeds the integer microsecond or elapsed nanosecond
+range stops the import. These checks use synthetic arrays only.
+
 ### Queued sealed tests (`#23`)
 
 No unseen file listed below has been opened or scored. The Brescia rule stays in force.

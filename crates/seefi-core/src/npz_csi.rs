@@ -433,23 +433,28 @@ fn extract_shape(hdr: &str) -> Option<Vec<usize>> {
     Some(dims)
 }
 
-fn read_timestamps_us(arr: &NpyArray<'_>, scale_to_us: f64) -> Result<Vec<u64>, CoreError> {
+fn read_timestamps_us(arr: &NpyArray<'_>, scale_to_us: u64) -> Result<Vec<u64>, CoreError> {
     if arr.shape.len() != 1 {
         return Err(bad("timestamp array must be 1D"));
     }
     let n = arr.shape[0];
-    let mut out = Vec::with_capacity(n.min(MAX_NPZ_FRAMES));
+    // Device clocks can exceed the exact integer range of f64.
+    let scale = |raw: u64| {
+        raw.checked_mul(scale_to_us)
+            .ok_or_else(|| bad("timestamp exceeds microsecond range"))
+    };
+    let mut out = Vec::with_capacity(n);
     match arr.dtype {
         NpyDtype::U64 => {
             for chunk in arr.data.as_chunks::<8>().0.iter().take(n) {
                 let raw = u64::from_le_bytes(*chunk);
-                out.push(((raw as f64) * scale_to_us).round().max(0.0) as u64);
+                out.push(scale(raw)?);
             }
         }
         NpyDtype::I64 => {
             for chunk in arr.data.as_chunks::<8>().0.iter().take(n) {
                 let raw = i64::from_le_bytes(*chunk).max(0) as u64;
-                out.push(((raw as f64) * scale_to_us).round().max(0.0) as u64);
+                out.push(scale(raw)?);
             }
         }
         NpyDtype::F64 => {
@@ -458,7 +463,7 @@ fn read_timestamps_us(arr: &NpyArray<'_>, scale_to_us: f64) -> Result<Vec<u64>, 
                 if !v.is_finite() {
                     return Err(bad("non-finite timestamp in .npy"));
                 }
-                out.push((v * scale_to_us).round().max(0.0) as u64);
+                out.push((v * scale_to_us as f64).round().max(0.0) as u64);
             }
         }
         NpyDtype::F32 => {
@@ -467,19 +472,19 @@ fn read_timestamps_us(arr: &NpyArray<'_>, scale_to_us: f64) -> Result<Vec<u64>, 
                 if !v.is_finite() {
                     return Err(bad("non-finite timestamp in .npy"));
                 }
-                out.push((v * scale_to_us).round().max(0.0) as u64);
+                out.push((v * scale_to_us as f64).round().max(0.0) as u64);
             }
         }
         NpyDtype::U32 => {
             for chunk in arr.data.as_chunks::<4>().0.iter().take(n) {
                 let raw = u32::from_le_bytes(*chunk);
-                out.push(((f64::from(raw)) * scale_to_us).round().max(0.0) as u64);
+                out.push(scale(u64::from(raw))?);
             }
         }
         NpyDtype::I32 => {
             for chunk in arr.data.as_chunks::<4>().0.iter().take(n) {
                 let raw = i32::from_le_bytes(*chunk).max(0) as u64;
-                out.push(((raw as f64) * scale_to_us).round().max(0.0) as u64);
+                out.push(scale(raw)?);
             }
         }
         NpyDtype::I8 | NpyDtype::I16 => {
@@ -535,19 +540,13 @@ pub fn parse_npz_csi_bytes(bytes: &[u8], source: SourceKind) -> Result<Vec<CsiFr
         )
     }) {
         let arr = parse_npy(raw)?;
-        let scale = if name.ends_with("_ms.npy") {
-            1_000.0
-        } else {
-            1.0
-        };
-        let parsed = read_timestamps_us(&arr, scale)?;
-        if parsed.len() != n_frames {
+        if arr.shape != [n_frames] {
             return Err(bad(format!(
-                "timestamp array '{name}' length {} does not match frame count {n_frames}",
-                parsed.len()
+                "timestamp array '{name}' must have one value per frame ({n_frames})"
             )));
         }
-        Some(parsed)
+        let scale = if name.ends_with("_ms.npy") { 1_000 } else { 1 };
+        Some(read_timestamps_us(&arr, scale)?)
     } else {
         None
     };
@@ -596,7 +595,11 @@ pub fn parse_npz_csi_bytes(bytes: &[u8], source: SourceKind) -> Result<Vec<CsiFr
             .map_or_else(|| (fi as u64) * 20_000, |v| v[fi].saturating_sub(t0));
         frames.push(CsiFrame::try_new(
             TimestampPair {
-                monotonic: MonotonicNs::new(elapsed_us.saturating_mul(1_000)),
+                monotonic: MonotonicNs::new(
+                    elapsed_us
+                        .checked_mul(1_000)
+                        .ok_or_else(|| bad("elapsed time exceeds nanosecond range"))?,
+                ),
                 wall_utc: None,
                 provenance,
             },
@@ -723,6 +726,24 @@ mod tests {
         out.extend_from_slice(&(!len).to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    #[test]
+    fn integer_clocks_keep_single_microsecond_deltas_and_refuse_overflow() {
+        let csi = encode_npy_i8_2d(2, 2, &[3, 4, 5, 6]);
+        let decode = |name: &str, ticks: &[u64]| {
+            let ts = encode_npy_u64_1d(ticks);
+            let archive = build_stored_npz_for_test(&[("csi_data.npy", &csi), (name, &ts)]);
+            parse_npz_csi_bytes(&archive, SourceKind::Replay)
+        };
+        let start = 1u64 << 53;
+        let frames = decode("timestamps_us.npy", &[start, start + 1]).unwrap();
+        assert_eq!(frames[1].timestamp.monotonic.as_ns(), 1_000);
+        let frames = decode("ts_ms.npy", &[start, start + 1]).unwrap();
+        assert_eq!(frames[1].timestamp.monotonic.as_ns(), 1_000_000);
+        assert!(decode("ts_ms.npy", &[0, u64::MAX]).is_err());
+        assert!(decode("timestamps_us.npy", &[0, u64::MAX]).is_err());
+        assert!(decode("timestamps_us.npy", &[1]).is_err());
     }
 
     #[test]
