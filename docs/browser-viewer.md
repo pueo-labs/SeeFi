@@ -17,6 +17,33 @@ New to waterfalls or floorplans? Press **Case 001: Movie night** (waterfalls) or
 
 It shows the waterfall, the 3D landscape, and the responsive 2-column **Home Map Studio 2.0** (local floorplan diagram upload, 2-click scale calibration, click-drag zone and wall drawing, auto-ring 8/12 sensors, WASM-safe one-click best-spot suggestion, live meter/room hover HUD, coverage preview, RF beam overlay, **Busy Evening** two-walker demo, multi-path synthetic RTI walk-by simulator with 2-shadow sample and CSV/PNG export, room summary badges, and clickable activity log), and works by mouse, touch or keyboard. Press `?` for the keys. The facts of the recording are also there as text, under **Description**.
 
+## Explore Movie night with the keyboard
+
+In **Case 001**, open **Explore the waterfall by time**. You can also
+focus the waterfall and press **C** to put the list at the current time.
+Only the synthetic case has this list. It stops at the current scene.
+
+1. Use the arrow keys in the list to read one sweep at a time. **Previous
+   change** and **Next change** skip to a change in the fraction of bins
+   at or above -75 dBFS, or a break in coverage. The first sweep is a
+   starting point. **Find current time** returns the selection to the clock.
+2. Read the counts for this sweep and the previous sweep. A difference of
+   at least ten percentage points marks a change. These choices help you
+   navigate this example. They do not identify a device or a cause.
+3. **Show on waterfall** pauses the replay, shows the full band and moves
+   focus to the picture. Bin 0 selects the strongest complete cell.
+   Enter a bin from 1 to 704 for its exact frequency bounds and relative
+   level. The readout uses uncalibrated dBFS. A gap has no level.
+4. **Return to view** restores the time, zoom and cursor from before the
+   first inspection in this scene. When the story asks you to tap a clue,
+   **Try this cell** or **Try this gap** submits the selection instead.
+
+The list reports missing and clipped cells separately and skips comparisons
+across incomplete coverage. It only announces selections on demand. Opening
+a file replaces the case. This is keyboard navigation for a staged example.
+Independent screen-reader trials and timing comparisons remain open in
+[#45](https://github.com/pueo-labs/SeeFi/issues/45).
+
 ## Your recordings stay with you
 
 The page is a single file with the program inside it, and it works offline. It carries a browser rule (a content security policy) that blocks every network request, and has no code that sends a recording anywhere.

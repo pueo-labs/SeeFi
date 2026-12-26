@@ -35,9 +35,40 @@ const open = files => {
 assert.equal(core.seefi_draw(0, 800, 600, 0), 0, "nothing is open yet");
 assert.equal(core.seefi_example(), 1);
 for (const view of [0, 1]) for (const [w, h] of [[360, 640], [1280, 720]]) assert.equal(core.seefi_draw(view, w, h, 0), 1, text());
+// The case timeline ends at the current scene and drives the same tap
+// decisions as the picture. A gap is selectable without inventing a bin.
+assert.equal(core.seefi_case_rows(), 0);
+assert.equal(core.seefi_case_start(), 1);
+assert.equal(core.seefi_case_rows(), 1);
+assert.equal(text().split("\n").length, 169);
+assert.doesNotMatch(text(), /Gap from|router|microwave/i);
+assert.equal(core.seefi_case_cell(169, 0, 0), 0);
+assert.equal(core.seefi_case_cell(3, 1, 1), 0, "first scene requires a button");
+core.seefi_seek(45000);
+assert.equal(core.seefi_case_cell(5, 704, 0), 1);
+assert.match(text(), /Bin 704 .*dBFS \(uncal\)/);
+assert.equal(core.seefi_case_return(), 45000);
+assert.equal(core.seefi_case_return(), -1);
+assert.equal(core.seefi_case_press(0), 2);
+assert.equal(core.seefi_case_cell(3, 500, 1), 2);
+for (let i = 0; i < 3; i++) {
+  assert.equal(core.seefi_case_press(0), 2);
+  assert.equal(core.seefi_case_give_up(), 2);
+}
+assert.equal(core.seefi_case_press(0), 2);
+assert.equal(core.seefi_case_press(1), 2);
+assert.equal(core.seefi_case_rows(), 1);
+const gap = text().split("\n").findIndex(line => line.includes("Gap from 130000 to 144000"));
+assert.ok(gap > 0);
+assert.equal(core.seefi_case_cell(gap, 0, 0), 1);
+assert.match(text(), /Power is unknown/);
+assert.doesNotMatch(text(), /Bin |dBm/);
+assert.equal(core.seefi_case_cell(gap, 0, 1), 2);
+assert.match(text(), /14 seconds/);
 const row = s => `2026-01-01, 12:00:0${s}, 100000000, 100500000, 100000.00, 20, -30, -31, -32, -33, -34\n`;
 assert.equal(open([["scan.csv", row(0) + row(5)]]), 1, text());
 assert.match(text(), /REPLAY/);
+assert.equal(core.seefi_case_rows(), 0, "a file replaces the case");
 assert.equal(open([["photo.jpg", "not a scan"]]), 0);
 assert.equal(core.seefi_draw(0, 800, 600, 0), 1, "a failed open must keep the old recording");
 
@@ -105,4 +136,4 @@ assert.match(text(), /"visits"/);
 putStr("800,600\n1.5,0.0,1;240,260;400,300;540,340\n0.9,2.0,0;560,260;400,320;260,340");
 assert.equal(core.seefi_home_simulate_multi_walkby(), 1, text());
 assert.match(text(), /2 path/);
-console.log(`PASS: browser viewer matches reference (${REFERENCE}), imports nothing, and Home Studio 2.0 + Case 002 + Multi Walk-By Sim work`);
+console.log(`PASS: browser viewer matches reference (${REFERENCE}), imports nothing, and Movie night navigation + Home Studio 2.0 + Case 002 + Multi Walk-By Sim work`);
