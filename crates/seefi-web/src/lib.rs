@@ -820,6 +820,8 @@ impl HomeSession {
 /// Functions the page calls. State lives in one thread-local, because a page has one thread.
 #[allow(unsafe_code)]
 pub mod exports {
+    #[cfg(test)]
+    mod tests;
     use super::{HomeSession, PickedFile, View, Viewer};
     use seefi_core::case_file::Case;
     use seefi_core::case_home::{
