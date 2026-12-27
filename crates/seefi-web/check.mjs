@@ -2,10 +2,14 @@
 // Checks that it needs nothing from outside, draws the reference image exactly, opens files,
 // and exercises the Home Map, Case 002, coverage preview, sensor editing, and room.json export.
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 
 const page = readFileSync(process.argv[2], "utf8");
-const REFERENCE = "e1ded22363751f46";
+const REFERENCE = "a24a9399b71f2513";
+const desktop = readFileSync(new URL("../../docs/assets/paused-hop-gap.png", import.meta.url));
+assert.equal(createHash("sha256").update(desktop).digest("hex").slice(0, 16), REFERENCE,
+  "the published desktop frame has drifted from the reference");
 
 // Nothing in the page may fetch, and the browser is told to refuse it as well.
 assert.match(page, /Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline';/);

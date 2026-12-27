@@ -397,7 +397,7 @@ Every parser below is pure Rust (zero external crates), enforces byte/element ca
 | ESPectre HTTP V8 stream | `espectre.rs` | `seefi watch-motion --espectre`, `seefi live-csi --espectre` | Loopback verified |
 | NumPy `.npz` / `.npy` (stored & deflate, CRC-32) | `npz_csi.rs` | `seefi watch-motion`, `seefi home-test score` | Reader ready (`#23`); pending ESPectre data terms |
 | RTI mesh CSV / NDJSON | `rti_ingest.rs` | `seefi room-replay`, `seefi-ui --live-rti`, browser viewer | Tested on UWB/Utah/Antwerp & synthetic |
-| SigMF, HackRF Sweep CSV, RTL-Power CSV | `sigmf.rs`, `hackrf_sweep.rs`, `rtl_power.rs` | `seefi`, `seefi-ui`, browser viewer | Parity verified (`e1ded22363751f46`) |
+| SigMF, HackRF Sweep CSV, RTL-Power CSV | `sigmf.rs`, `hackrf_sweep.rs`, `rtl_power.rs` | `seefi`, `seefi-ui`, browser viewer | Parity verified (`a24a9399b71f2513`) |
 
 The NPZ reader requires one timestamp per frame when a clock is present.
 Integer microsecond and millisecond clocks retain single-tick differences above
