@@ -38,6 +38,22 @@ Only the synthetic case has this list. It stops at the current scene.
    first inspection in this scene. When the story asks you to tap a clue,
    **Try this cell** or **Try this gap** submits the selection instead.
 
+### Check a reading in the first scene
+
+Before choosing **Take the case**, open the list at 84 seconds. Choose
+**Previous change** once. Leave **Bin** at zero and select **Show on
+waterfall**. At 81 seconds, 184 of 704 bins meet the threshold, up from
+24 in the previous sweep. The difference is 22.7 percentage points.
+
+![Movie night at 81 seconds. The readout names bin 484 and the cursor sits on the same peak.](assets/movie-night-inspect.png)
+
+Bin 484 starts at 2460.375 MHz and ends just before 2460.500 MHz. Its
+center rounds to 2460.438 MHz on the display. Both readouts should say
+`-56.96 dBFS` in this synthetic example. Earlier versions could show the
+next bin at the cursor. **Return to view** takes you back to 84 seconds.
+
+### What the list can tell you
+
 The list reports missing and clipped cells separately and skips comparisons
 across incomplete coverage. It only announces selections on demand. Opening
 a file replaces the case. This is keyboard navigation for a staged example.

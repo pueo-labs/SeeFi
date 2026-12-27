@@ -19,7 +19,9 @@ Two minutes, nothing to install, and you'll know how to read a waterfall — or 
 
 In Movie night, open **Explore the waterfall by time** to jump between
 changes, inspect a frequency bin or try a clue from the keyboard.
-[See the controls](docs/browser-viewer.md#explore-movie-night-with-the-keyboard).
+[Inspect a change at 81 seconds](docs/browser-viewer.md#check-a-reading-in-the-first-scene) and compare the keyboard reading with the cursor.
+
+[What comes next](docs/roadmap.md#next-checks) covers short bursts, keyboard access and how to tell a missing measurement from a quiet one.
 
 In **Home Map** mode you can also upload your own floorplan diagram, place sensors, preview coverage, and step through a timestamped activity log. The same page opens your own `rtl_power`, `hackrf_sweep`, SigMF, RTI mesh CSV and SeeFi recordings, on a computer or a phone. It works offline and blocks its own network access, so your recordings stay with you ([browser viewer](docs/browser-viewer.md) · [home floorplan guide](docs/home-floorplan.md)).
 
@@ -113,4 +115,4 @@ These are replays of other people's recordings. No hardware has been qualified. 
 
 > **Provided "as is" for education, science and hobby radio** (MIT OR Apache-2.0). **Not for life safety, medical or vital-sign monitoring, intrusion or security alarms, emergency response, or covert or non-consensual surveillance.** Use live sensing only in spaces you own or where everyone has agreed, and follow local radio and privacy law. Never connect a transmitter directly to a receiver without enough attenuation (keep a HackRF input at or below `-5 dBm`). The full terms are in [legal and responsible use](docs/legal-and-responsible-use.md).
 
-**Status:** `v0.15.0`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.
+**Status:** `v0.15.1`. CI checks Linux, macOS and Windows. A HackRF Pro has passed a smoke test on Windows. No calibrated bench test has been run, so HackRF frequency accuracy, ESP32 motion sensing, the ESP32 mesh and coherent arrays remain unqualified.

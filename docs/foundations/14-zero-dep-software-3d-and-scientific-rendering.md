@@ -625,7 +625,7 @@ Verified on the deterministic Gate G1 artifacts in [visual-verification.md](../v
 |---|---:|---:|---:|---:|---:|---|
 | [hero.png](../assets/hero.png) | `1440 × 860` | `3,715,200 B` | `926 KB` | **`4.01×`** | `1.99 bpp` | `Up` collapse on repeated sweeps + `Sub` on chrome |
 | [paused-hop-gap.png](../assets/paused-hop-gap.png) | `1440 × 860` | `3,715,200 B` | `734 KB` | **`5.06×`** | `1.58 bpp` | Longer time-scale sweep repeat + regular `45°` gap hatch |
-| [zoomed-hop-help.png](../assets/zoomed-hop-help.png) | `1440 × 860` | `3,715,200 B` | `433 KB` | **`8.58×`** | `0.93 bpp` | Translucent modal flat fills + wider frequency bin spans |
+| [zoomed-hop-help.png](../assets/zoomed-hop-help.png) | `1440 × 860` | `3,715,200 B` | `292 KB` | **`12.73×`** | `1.89 bpp` | Translucent modal flat fills + wider frequency bin spans |
 | [high-contrast-mono.png](../assets/high-contrast-mono.png) | `800 × 600` | `1,440,000 B` | `347 KB` | **`4.15×`** | `1.93 bpp` | Identical R=G=B triplets (`dist = 1` / `Sub = 0`) |
 
 #### Exact Checksum Throughput Bottlenecks (`adler32` & `crc32`)

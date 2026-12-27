@@ -28,7 +28,7 @@ cargo run --locked --release --bin seefi -- verify --out-dir ./gate-g1-out
 
 ![SeeFi paused at hop and gap](assets/paused-hop-gap.png)
 
-Cursor locked on the post-hop carrier (`2462.000 MHz`, `-48.36 dBFS (uncal)` at `t = 12.00 s`) with amber `II FROZEN` & `[SPACE] RESUME` controls active. At `t = 12.00 s`, the 1D optical cavity simultaneously captures all four RF morphologies: steady CW (`2415 MHz`), weak `+5 dB` beacon (`2426 MHz`), active wideband flat-top OFDM burst (`2448 MHz`), post-hop carrier (`2462 MHz`), and ghostly pre-hop `MAX-HOLD` history (`2437 MHz`) directly above the explicit `1.20 s` gap band.
+Cursor locked on the post-hop carrier (`2462.000 MHz`, uncalibrated dBFS at `t = 12.00 s`) with amber `II FROZEN` & `[SPACE] RESUME` controls active. At `t = 12.00 s`, the 1D optical cavity simultaneously captures all four RF morphologies: steady CW (`2415 MHz`), weak `+5 dB` beacon (`2426 MHz`), active wideband flat-top OFDM burst (`2448 MHz`), post-hop carrier (`2462 MHz`), and ghostly pre-hop `MAX-HOLD` history (`2437 MHz`) directly above the explicit `1.20 s` gap band.
 
 ---
 
@@ -87,10 +87,10 @@ Vector 1D trace export (with optical gradient underfill & Max-Hold contour): [as
 |---|---|---|
 | `seefi_canonical_v1.seefi-bin` | Paired binary replay (`1.53 MB`, `1024 × 296`) | `8e70ff1a07e2` |
 | [assets/hero.png](assets/hero.png) | `1440 × 860` PNG (`926 KB`) | `d08e0c6a4ce20b1f` |
-| [assets/paused-hop-gap.png](assets/paused-hop-gap.png) | `1440 × 860` PNG (`734 KB`) | `e1ded22363751f46` |
-| [assets/compact-800x600.png](assets/compact-800x600.png) | `800 × 600` PNG (`404 KB`) | `640347f42214a2e5` |
-| [assets/high-contrast-mono.png](assets/high-contrast-mono.png) | `800 × 600` PNG (`347 KB`) | `0f08a33556089ae4` |
-| [assets/zoomed-hop-help.png](assets/zoomed-hop-help.png) | `1440 × 860` PNG (`433 KB`) | `230d0f7dbd24a683` |
+| [assets/paused-hop-gap.png](assets/paused-hop-gap.png) | `1440 × 860` PNG (`734 KB`) | `a24a9399b71f2513` |
+| [assets/compact-800x600.png](assets/compact-800x600.png) | `800 × 600` PNG (`404 KB`) | `5439a5a023f34980` |
+| [assets/high-contrast-mono.png](assets/high-contrast-mono.png) | `800 × 600` PNG (`347 KB`) | `3304fe9719767fc7` |
+| [assets/zoomed-hop-help.png](assets/zoomed-hop-help.png) | `1440 × 860` PNG (`292 KB`) | `f9eb41e35a8e3cae` |
 | [assets/trace.svg](assets/trace.svg) | Vector SVG (`41.3 KB`) | `ef084e69fad66649` |
 
 ---
@@ -98,6 +98,8 @@ Vector 1D trace export (with optical gradient underfill & Max-Hold contour): [as
 ## 6. Desktop Viewer (`seefi-ui`, Issue `#3`) — Gate G2 Benchmark & Zoom View
 
 ![SeeFi zoomed frequency hop with optional keyboard help overlay](assets/zoomed-hop-help.png)
+
+The zoomed frame uses the canonical fixture from 2450 to 2470 MHz, frozen at 12 seconds with the cursor at 2462 MHz and keyboard help open. The [keyboard example](browser-viewer.md#check-a-reading-in-the-first-scene) uses a separate synthetic recording.
 
 ### Short capture: the hop, then the gap
 
@@ -122,6 +124,6 @@ seefi render-capture ./out/seefi_canonical_v1.seefi-meta.json --out capture.png 
 | `hero-1440x860` | `1440 × 860` | `6.73 ms` | `6.36 ms` | `9.11 ms` | **`9.21 ms`** | `9.26 ms` | Pass (1.8× margin) |
 | `fhd-1920x1080` | `1920 × 1080` | `9.05 ms` | `8.23 ms` | `9.75 ms` | **`11.17 ms`** | `11.53 ms` | Pass (1.5× margin) |
 
-- **Bit-exact headless/desktop parity:** `seefi-ui`'s frozen `1440 × 860` frame matches [assets/paused-hop-gap.png](assets/paused-hop-gap.png) (`sha256=e1ded22363751f46`) identically.
+- **Bit-exact headless/desktop parity:** `seefi-ui`'s frozen `1440 × 860` frame matches [assets/paused-hop-gap.png](assets/paused-hop-gap.png) (`sha256=a24a9399b71f2513`) identically.
 - **GPU escalation verdict:** Not triggered—even with anti-aliased SDF typography, capsule-smoothed 1D curves, derived Max-Hold contour, optical gradient underfill, and a `1,024`-bin × `320`-sweep timeline, pure CPU `softbuffer` stays solidly below the 60 Hz (`16.6 ms`) frame budget at Full HD with zero GPU shader or driver complexity.
 - **Linux host qualification note:** CI executes `seefi-ui --bench` on `ubuntu-latest`, `macos-latest`, and `windows-latest` on every commit; visual-window ergonomic testing on a physical Linux Wayland/X11 monitor remains part of local bench sign-off.

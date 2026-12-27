@@ -1452,10 +1452,9 @@ pub fn render_instrument(
     fb.fill_rect(0, footer_y, w, footer_h, tokens::BAR_BG);
     fb.hline(0, w - 1, footer_y, bezel_color);
 
-    if let (Some(first), Some(view)) = (sweeps.first(), active_range) {
+    if let (Some(latest), Some(view)) = (sweeps.last(), active_range) {
         let lo = view.low().as_hz();
         let span = view.span().as_hz();
-        let full_lo = first.range().low().as_hz();
 
         // Minor intermediate ticks
         let minor_divs = major_x_divs * 2;
@@ -1508,7 +1507,7 @@ pub fn render_instrument(
         }
 
         // Subtle right-margin RBW caption in footer gutter
-        let rbw_hz = first.bin_width().as_hz();
+        let rbw_hz = latest.bin_width().as_hz();
         let rbw_lbl = if rbw_hz < 1_000 {
             format!("{rbw_hz} Hz")
         } else {
@@ -1540,13 +1539,7 @@ pub fn render_instrument(
             fb.fill_rect(cx - 1, divider_y - 1, 3, 4, accent);
             fb.fill_rect(cx - 1, footer_y, 3, 4, accent);
 
-            let bin_idx = (((cur_hz.saturating_sub(full_lo)) as f64)
-                / (first.bin_width().as_hz().max(1) as f64))
-                .round() as usize;
-            let cur_db = sweeps
-                .last()
-                .and_then(|s| s.bins().get(bin_idx))
-                .and_then(|b| b.as_finite_db());
+            let cur_db = cursor_level(latest, cur_hz);
 
             // Precision SDF target reticle snapped onto the 1D live spectrum trace
             if let Some(db) = cur_db {
@@ -2107,6 +2100,16 @@ fn estimate_cadence_ns(sweeps: &[&SweepRow]) -> u64 {
     diffs[diffs.len() / 2]
 }
 
+fn cursor_level(row: &SweepRow, hz: u64) -> Option<f32> {
+    // Each bin owns [low, high). Rounding a bin center selects its neighbor.
+    if !row.range().contains(Hz::from_hz(hz)) {
+        return None;
+    }
+    let offset = hz - row.range().low().as_hz();
+    let index = usize::try_from(offset / row.bin_width().as_hz()).ok()?;
+    row.bins().get(index)?.as_finite_db()
+}
+
 fn find_nearest_sweep<'a>(
     sweeps: &[&'a SweepRow],
     target_ns: u64,
@@ -2463,6 +2466,44 @@ mod tests {
     use crate::fixture::generate_canonical_v1;
     use crate::palette::PaletteKind;
     use crate::sha256::sha256_hex;
+
+    #[test]
+    fn cursor_uses_the_containing_bin_even_at_the_last_center()
+    -> Result<(), crate::error::CoreError> {
+        use crate::spectrum::{BinSample, SweepRow};
+        use crate::units::{
+            CalibrationState, FrequencyRange, Hz, MonotonicNs, TimestampPair, TimestampProvenance,
+        };
+        let low = 2_460_375_000;
+        let width = 125_000;
+        let row = SweepRow::try_new(
+            TimestampPair {
+                monotonic: MonotonicNs::from_ms(81_000),
+                wall_utc: None,
+                provenance: TimestampProvenance::SyntheticDeterministic,
+            },
+            FrequencyRange::try_new(Hz::from_hz(low), Hz::from_hz(low + 3 * width))?,
+            Hz::from_hz(width),
+            &CalibrationState::Uncalibrated,
+            None,
+            vec![
+                BinSample::Value(-56.96),
+                BinSample::Missing,
+                BinSample::Value(-58.29),
+            ],
+        )?;
+        assert_eq!(super::cursor_level(&row, low - 1), None);
+        for offset in [0, width / 2, width - 1] {
+            assert_eq!(super::cursor_level(&row, low + offset), Some(-56.96));
+            assert_eq!(super::cursor_level(&row, low + width + offset), None);
+            assert_eq!(
+                super::cursor_level(&row, low + 2 * width + offset),
+                Some(-58.29)
+            );
+        }
+        assert_eq!(super::cursor_level(&row, low + 3 * width), None);
+        Ok(())
+    }
 
     #[test]
     fn axis_labels_gain_decimals_only_on_narrow_spans() {

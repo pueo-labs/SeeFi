@@ -88,7 +88,7 @@ fn opening_a_file_only_replaces_the_case_on_success() {
     assert_eq!(seefi_case_until_ms(), 0.0);
     ok(seefi_draw(0, 800, 600, 1));
     ok(seefi_reference_digest());
-    assert!(text().starts_with("e1ded22363751f46"));
+    assert!(text().starts_with("a24a9399b71f2513"));
 }
 
 #[test]
