@@ -60,7 +60,9 @@ use seefi_core::scene_holography::{Holography3DConfig, render_holography_3d};
 use seefi_core::scene_localize::{Localize3DConfig, render_emitters_3d};
 use seefi_core::scene_radar::{Radar3DConfig, render_radar_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_rti_3d};
-use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d_with};
+use seefi_core::scene_terrain::{
+    Terrain3DConfig, TerrainViewMode, inspect_terrain_pixel, render_terrain_3d_with,
+};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::spectrum::{GapReason, SpectrumTimeline, TimelineEntry};
 use seefi_core::summary::WindowSummary;
@@ -216,8 +218,10 @@ struct InstrumentApp {
     camera: OrbitCamera,
     turntable_orbit: bool,
     dragging_orbit: bool,
+    orbit_press_xy: Option<(f64, f64)>,
     last_cursor_xy: Option<(f64, f64)>,
     cursor_xy: (f64, f64),
+    terrain_view_mode: TerrainViewMode,
     dock_rects: [(i32, i32, i32, i32); 7],
     show_help: bool,
     toast: Option<(String, Instant)>,
@@ -303,8 +307,10 @@ impl InstrumentApp {
             camera: initial_mode.default_camera(),
             turntable_orbit: false,
             dragging_orbit: false,
+            orbit_press_xy: None,
             last_cursor_xy: None,
             cursor_xy: (0.0, 0.0),
+            terrain_view_mode: TerrainViewMode::Studio,
             dock_rects: [(0, 0, 0, 0); 7],
             show_help: false,
             toast: None,
@@ -376,8 +382,10 @@ impl InstrumentApp {
             camera: initial_mode.default_camera(),
             turntable_orbit: false,
             dragging_orbit: false,
+            orbit_press_xy: None,
             last_cursor_xy: None,
             cursor_xy: (0.0, 0.0),
+            terrain_view_mode: TerrainViewMode::Studio,
             dock_rects: [(0, 0, 0, 0); 7],
             show_help: false,
             toast: None,
@@ -726,6 +734,8 @@ impl InstrumentApp {
                     camera: self.camera,
                     freeze_at_ms: self.config.freeze_at_ms,
                     show_callouts: true,
+                    view_mode: self.terrain_view_mode,
+                    show_contours: true,
                 },
             )
             .map_err(|e| e.to_string()),
@@ -1351,7 +1361,39 @@ impl ApplicationHandler for InstrumentApp {
                     }
                 }
                 self.dragging_orbit = state == ElementState::Pressed && self.mode.is_3d();
-                if !self.dragging_orbit {
+                if self.dragging_orbit {
+                    self.orbit_press_xy = Some(self.cursor_xy);
+                } else {
+                    if state == ElementState::Released
+                        && self.mode == ViewMode::Terrain3D
+                        && let Some((px0, py0)) = self.orbit_press_xy.take()
+                        && (self.cursor_xy.0 - px0).hypot(self.cursor_xy.1 - py0) < 4.0
+                    {
+                        let cfg = Terrain3DConfig {
+                            width: self.config.width,
+                            height: self.config.height,
+                            palette: self.config.palette,
+                            scale: self.config.scale,
+                            camera: self.camera,
+                            freeze_at_ms: self.config.freeze_at_ms,
+                            show_callouts: true,
+                            view_mode: self.terrain_view_mode,
+                            show_contours: true,
+                        };
+                        if let Ok(Some(pick)) = inspect_terrain_pixel(
+                            &self.timeline,
+                            cfg,
+                            self.cursor_xy.0 as f32,
+                            self.cursor_xy.1 as f32,
+                        ) {
+                            self.show_toast(pick.format_readout());
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        }
+                    } else {
+                        self.orbit_press_xy = None;
+                    }
                     self.last_cursor_xy = None;
                 }
             }
@@ -1588,7 +1630,18 @@ impl ApplicationHandler for InstrumentApp {
                             }
                         }
                         "v" | "V" => {
-                            if self.mode == ViewMode::Rti3D {
+                            if self.mode == ViewMode::Terrain3D {
+                                self.terrain_view_mode = match self.terrain_view_mode {
+                                    TerrainViewMode::Studio => TerrainViewMode::Calibrated,
+                                    TerrainViewMode::Calibrated => TerrainViewMode::Studio,
+                                };
+                                self.show_toast(match self.terrain_view_mode {
+                                    TerrainViewMode::Studio => "3D TERRAIN: STUDIO (LIT)",
+                                    TerrainViewMode::Calibrated => {
+                                        "3D TERRAIN: CALIBRATED (UNLIT LUT)"
+                                    }
+                                });
+                            } else if self.mode == ViewMode::Rti3D {
                                 self.rti_2d_view = !self.rti_2d_view;
                                 self.show_toast(if self.rti_2d_view {
                                     "MODE 3: 2D HOME FLOORPLAN"
@@ -1785,6 +1838,17 @@ fn bench_3d_field_modes() -> Result<(), String> {
         let mut cfg = Terrain3DConfig {
             width: w3,
             height: h3,
+            view_mode: TerrainViewMode::Studio,
+            ..Terrain3DConfig::default()
+        };
+        cfg.camera.yaw_deg += (i as f32) * 3.0;
+        render_terrain_3d_with(&tl, &summary, cfg).map_err(|e| e.to_string())
+    })?;
+    bench_scene("3d-terrain-cal", w3, h3, 60, |i| {
+        let mut cfg = Terrain3DConfig {
+            width: w3,
+            height: h3,
+            view_mode: TerrainViewMode::Calibrated,
             ..Terrain3DConfig::default()
         };
         cfg.camera.yaw_deg += (i as f32) * 3.0;
