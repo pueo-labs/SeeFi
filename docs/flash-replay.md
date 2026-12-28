@@ -75,11 +75,45 @@ hardware before deciding. Timing varies, and these offsets share a
 single layout, so individual pulses cannot be treated as independent
 trials of general performance.
 
+## Overlapping flashes, gap-edge pulses and duration honesty
+
+Run the harder synthetic fixture (`--overlap`) with 14 events per replay across
+the same 24 seeds (6 isolated 10 ms flashes, 2 same-bucket pairs of a -42 dBFS
+primary and a -48 dBFS secondary 20 ms apart, 2 gap-edge flashes touching a
+3-second gap at 30.05 s..33.05 s, and 2 separate 3-sweep bursts flanking that
+gap):
+
+~~~sh
+cargo test --locked -p seefi-core --example flash
+cargo run --locked --release -p seefi-core --example flash -- --overlap > overlap.csv
+~~~
+
+Held-out seeds 12 through 23 (12 replays x 14 events = 168 events, including 48
+overlapping-bucket flashes and 24 gap-edge flashes; all 12 matched quiet
+controls had zero false marks and zero plot RGB changes):
+
+| Rows | Ordinary hits | Single-margin hits | Multi-margin hits | Overlap (Single / Multi) | Gap-edge (Single / Multi) | Multi duration errors | Ordinary p95 | Single p95 | Multi p95 |
+| ---: | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 100 | 1 / 168 | 96 / 168 | 168 / 168 | 24 / 48 vs 48 / 48 | 0 / 24 vs 24 / 24 | 0 | 2,054 us | 2,474 us | 2,454 us |
+| 300 | 6 / 168 | 96 / 168 | 168 / 168 | 24 / 48 vs 48 / 48 | 0 / 24 vs 24 / 24 | 0 | 3,391 us | 4,605 us | 4,321 us |
+| 600 | 14 / 168 | 108 / 168 | 168 / 168 | 24 / 48 vs 48 / 48 | 0 / 24 vs 24 / 24 | 0 | 4,918 us | 5,321 us | 5,282 us |
+
+The single-winner margin missed every weaker overlapping pulse (24 of 48) and
+every gap-edge pulse (0 of 24) because a single `best` value drops secondary
+events and `if row.gap { continue; }` suppressed partially gapped buckets. The
+bounded multi-event margin summary (`MAX_EVENTS_PER_ROW = 8`) recovered all 168
+of 168 events at 100, 300 and 600 rows with exact contiguous-sweep durations
+(10 ms for 1-sweep flashes and two separate 30 ms bursts across the gap, with
+zero invented duration across gaps and zero events attributed to missing or
+clipped cells). Multi-margin p95 overhead was +7.4% at 600 rows and +19.5% at
+100 rows on this shared Windows host, while the 300-row p95 (+27.4% on seed 23
+under concurrent local builds) exceeded 20% and needs an idle-host check before
+changing the default viewer.
+
 ## What would change the decision
 
-Try two pulses in one bucket and a pulse touching a gap first. The
-single winner can hide a weaker event. Then test whether readers can
-return to the exact sweep and bin and distinguish a flash from a
-sustained signal without extending either across a gap. Count duration
-errors and missed selections per replay. Pixel changes alone cannot
+Measure multi-margin p95 redraw overhead on an idle target machine (especially
+at 100 and 300 rows) and run an independent reader check confirming people can
+return to the exact sweep and bin and distinguish a 10 ms flash from a sustained
+signal without extending either across a gap. Pixel changes alone cannot
 establish a tenfold improvement for readers.
