@@ -54,11 +54,23 @@ next bin at the cursor. **Return to view** takes you back to 84 seconds.
 
 ### What the list can tell you
 
-The list reports missing and clipped cells separately and skips comparisons
-across incomplete coverage. It only announces selections on demand. Opening
-a file replaces the case. This is keyboard navigation for a staged example.
-Independent screen-reader trials and timing comparisons remain open in
-[#45](https://github.com/pueo-labs/SeeFi/issues/45).
+The linked **Explore waterfall changes (keyboard timeline)** panel derives a bounded three-level model (overview, contiguous change intervals / frequency sub-bands, and exact cell readout) from the exact same replay bins and gap flags as the waterfall canvas. It works on **Case 001** (capped strictly at the current scene so future scenes never leak) and on the built-in **Example** or opened recordings:
+
+- **Time first (intervals):** groups sweeps into contiguous quiet intervals, active intervals, high-activity bursts, explicit gaps, and incomplete coverage. Use **Previous change** (`[`), **Next change** (`]`), and **Compare neighbors** (`K`) to inspect transitions without comparing power across gaps or incomplete sweeps.
+- **Frequency first (sub-bands):** divides the visible band into 8 linked sub-bands with active sweep counts, gap counts, and peak cells so narrow periodic signals remain directly reachable without scanning every sweep.
+- **Bidirectional focus:** press `Enter` on an interval or sub-band (or **Show on waterfall**) to jump to the exact time and frequency bin and focus the canvas; press `C` on the canvas to return focus to the current interval/sub-band, or `B` / **Return to view** to restore the prior time, zoom, and cursor.
+- **Honest epistemic boundaries:** missing and clipped cells are reported separately, explicit gaps report `power is unknown` (never silence or `0 dB`), provenance and calibration (`SYNTHETIC` / `REPLAY`, `dBFS (uncal)` vs. `dBm`) stay explicit at every level, announcements fire only on demand (never on animation frames), and no device, person, or cause is inferred.
+
+#### Automated keyboard-mechanics benchmark
+
+`cargo test --locked -p seefi-web --test change_nav_benchmark -- --nocapture` compares command counts across existing keyboard stepping (`500 ms` `ArrowUp`/`ArrowDown` + `Description`), coarse-to-fine direct slider seek + `Description`, a plain sequential sweep table, and the linked change timeline on both **Case 001: Movie night** (`160 s`, `293` sweeps + `1` explicit `14 s` gap) and a second deterministic synthetic replay (`120 s`, two bursts, quiet intervals, and one `12 s` gap):
+
+| Fixture | 500 ms stepping + Description | Direct slider seek + Description | Plain sweep table | Linked change timeline | Reduction vs. 500 ms / table / direct seek | Correct ranges | Gap-as-silence errors |
+|---|---:|---:|---:|---:|---|---:|---:|
+| Movie night (`Case 001`, 160 s, 5 clues) | `289` | `N/A` (varies by scene) | `261` | `15` | `19.3x` / `17.4x` | `5 / 5` | `0` |
+| Synthetic two-burst / quiet / gap (`120 s`, 4 targets) | `217` | `39` | `193` | `13` (`10` nav-only) | `16.7x` / `14.8x` / `3.0x` | `4 / 4` | `0` |
+
+These automated tests verify keyboard mechanics, exact time ranges, and zero gap-as-silence errors only. Independent daily screen-reader user trials remain open in [#45](https://github.com/pueo-labs/SeeFi/issues/45) before claiming accessibility.
 
 ## Your recordings stay with you
 

@@ -69,6 +69,21 @@ assert.match(text(), /Power is unknown/);
 assert.doesNotMatch(text(), /Bin |dBm/);
 assert.equal(core.seefi_case_cell(gap, 0, 1), 2);
 assert.match(text(), /14 seconds/);
+
+// Linked change-timeline exports (#45): overview, time intervals, frequency bands, compare, jump, return
+assert.equal(core.seefi_nav_timeline_json(), 1, text());
+const nav = JSON.parse(text());
+assert.equal(nav.overview.gap_intervals, 1);
+assert.ok(nav.intervals.length >= 4 && nav.bands.length === 8);
+const navGap = nav.intervals.find(iv => iv.is_gap === 1);
+assert.ok(navGap && navGap.start_ms === 130000 && navGap.end_ms === 144000);
+assert.equal(core.seefi_nav_compare(navGap.index), 1, text());
+assert.match(text(), /power is unknown/i);
+assert.doesNotMatch(text(), /router|microwave|oven|speaker|bulb|dBm/i);
+core.seefi_seek(45000);
+assert.equal(core.seefi_nav_jump(navGap.row_index, 0, 0), 1, text());
+assert.match(text(), /power is unknown/i);
+assert.equal(core.seefi_nav_return(), 45000);
 const row = s => `2026-01-01, 12:00:0${s}, 100000000, 100500000, 100000.00, 20, -30, -31, -32, -33, -34\n`;
 assert.equal(open([["scan.csv", row(0) + row(5)]]), 1, text());
 assert.match(text(), /REPLAY/);

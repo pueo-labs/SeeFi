@@ -68,6 +68,31 @@ fn navigation_preserves_zoom_and_skips_a_gap_without_a_power_value() {
 }
 
 #[test]
+fn linked_change_timeline_exports_round_trip_and_preserve_gaps() {
+    ok(seefi_example());
+    ok(seefi_nav_timeline_json());
+    assert!(text().contains("\"intervals\":["));
+    assert!(text().contains("\"bands\":["));
+    assert!(text().contains("\"gap_intervals\":1"));
+    assert!(seefi_nav_find_interval(10_500.0) >= 0);
+
+    ok(seefi_case_start());
+    ok(seefi_nav_timeline_json());
+    // Scene 0 stops at 84,000 ms so the later 130..144 s gap must not leak.
+    assert!(text().contains("\"gap_intervals\":0"));
+    assert!(!text().to_ascii_lowercase().contains("microwave"));
+    seefi_seek(30_000.0);
+    let idx = seefi_nav_find_interval(30_000.0);
+    assert!(idx >= 0);
+    ok(seefi_nav_compare(idx as u32));
+    assert!(text().contains("SYNTHETIC"));
+    assert!(text().contains("dBFS (uncal)"));
+    ok(seefi_nav_jump(2, 0, 0));
+    assert_eq!(seefi_nav_return(), 30_000.0);
+    assert_eq!(seefi_nav_return(), -1.0);
+}
+
+#[test]
 fn opening_a_file_only_replaces_the_case_on_success() {
     ok(seefi_case_start());
     input(b"a");
