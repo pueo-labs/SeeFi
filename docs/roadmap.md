@@ -13,7 +13,7 @@ cursor. Both now use the bin containing the selected frequency. Try the
 [81-second example](browser-viewer.md#check-a-reading-in-the-first-scene).
 
 1. [Independent readers](https://github.com/pueo-labs/SeeFi/issues/45) should try finding a change, identifying a gap and returning to the original view without sighted guidance. Record wrong answers and time to completion. The automated replay verifies the numbers but cannot tell us whether the announcements are understandable.
-2. [Short flashes](https://github.com/pueo-labs/SeeFi/issues/47) can fall between visible rows on a small screen. The [synthetic replay](flash-replay.md) retained 120 of 120 isolated flashes with a margin tick at 300 rows. Next test overlapping flashes and whether readers can tell how long they lasted. Require the correct time and bin, no false events on quiet controls and no invented duration across gaps before changing the default.
+2. [Short flashes](https://github.com/pueo-labs/SeeFi/issues/47) can fall between visible rows on a small screen. The [synthetic replay](flash-replay.md) retained 120 of 120 isolated flashes at 300 rows, and its `--overlap` follow-up recovered 168 of 168 overlapping, gap-edge and gap-split events with zero duration errors and zero quiet-control false marks. Next verify idle-host p95 redraw overhead at 100 and 300 rows and test whether independent readers can tell how long flashes lasted before changing the default.
 3. Keep the hardware gates below separate. A match between two displays of synthetic data cannot establish calibration or real-world motion accuracy.
 
 ## 1. Locked Architectural Decisions (ADRs)
