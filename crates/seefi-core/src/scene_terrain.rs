@@ -795,8 +795,8 @@ pub fn render_terrain_3d_with(
     }
 
     // Emit surface triangles strictly skipping gaps and missing cells.
-    for iy in 0..(ny - 1) {
-        if mesh.row_gap_after[iy] {
+    for (iy, &gap_after) in mesh.row_gap_after.iter().enumerate().take(ny - 1) {
+        if gap_after {
             continue;
         }
         let b0 = iy * nx;
@@ -929,8 +929,8 @@ pub fn render_terrain_3d_with(
                 ),
             ];
             let z_lift = Vec3::new(0.0, 0.0, 0.008);
-            for iy in 0..(ny - 1) {
-                if mesh.row_gap_after[iy] {
+            for (iy, &gap_after) in mesh.row_gap_after.iter().enumerate().take(ny - 1) {
+                if gap_after {
                     continue;
                 }
                 let b0 = iy * nx;
@@ -1420,8 +1420,8 @@ pub fn project_terrain_sample(
 
     let mut best: Option<(u128, usize, usize, RetainedCell)> = None;
     let mut min_time_diff = u64::MAX;
-    for iy in 0..mesh.ny {
-        let Some(row) = &mesh.row_cells[iy] else {
+    for row_opt in mesh.row_cells.iter().take(mesh.ny) {
+        let Some(row) = row_opt else {
             continue;
         };
         for cell in row.iter().flatten() {
@@ -1436,8 +1436,8 @@ pub fn project_terrain_sample(
     }
 
     let time_tol = min_time_diff.saturating_add(50);
-    for iy in 0..mesh.ny {
-        let Some(row) = &mesh.row_cells[iy] else {
+    for (iy, row_opt) in mesh.row_cells.iter().enumerate().take(mesh.ny) {
+        let Some(row) = row_opt else {
             continue;
         };
         for (ix, cell_opt) in row.iter().enumerate() {
