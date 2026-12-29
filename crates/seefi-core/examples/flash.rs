@@ -1,10 +1,12 @@
 //! Synthetic Movie night follow-up. See docs/flash-replay.md for assumptions.
 //! The overlay is experimental. The shipped viewer never calls this example.
 use seefi_core::error::CoreError;
+use seefi_core::flash_margin::{FlashMarginSummary, timestamp_to_row};
 use seefi_core::palette::PaletteLut;
 use seefi_core::provenance::SourceKind;
 use seefi_core::render::{
-    FrameBuffer, RenderConfig, plot_x_bounds, render_instrument, waterfall_y_bounds,
+    FrameBuffer, RenderConfig, plot_x_bounds, render_instrument,
+    render_instrument_with_flash_margin, waterfall_y_bounds,
 };
 use seefi_core::spectrum::{
     AcquisitionGap, BinSample, GapReason, SpectrumTimeline, SweepRow, TimelineEntry,
@@ -22,7 +24,6 @@ const STEP: u64 = 125_000;
 const PERIOD: u64 = 10;
 const THRESHOLD: f32 = -55.0;
 const WIDTH: u32 = 640;
-const MAX_EVENTS_PER_ROW: usize = 8;
 
 type Fixture = (SpectrumTimeline, Vec<(u64, u64)>);
 
@@ -42,23 +43,6 @@ struct TruthEvent {
     hz: u64,
     sweeps: usize,
     kind: TruthKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BucketEvent {
-    peak_db: f32,
-    start_ms: u64,
-    end_ms: u64,
-    sweeps: usize,
-    hz: u64,
-    adjacent_gap: bool,
-}
-
-#[derive(Clone, Default)]
-struct MultiRow {
-    events: Vec<BucketEvent>,
-    counts: [usize; 3],
-    gap: bool,
 }
 
 fn fixture(seed: usize, quiet: bool) -> Result<Fixture, CoreError> {
@@ -438,143 +422,17 @@ fn overlap_fixture(
     Ok((timeline, truth))
 }
 
-fn push_bucket_event(rows: &mut [MultiRow], h: usize, ev: BucketEvent) {
-    let j = bucket((ev.start_ms / PERIOD) as usize, h);
-    let list = &mut rows[j].events;
-    list.push(ev);
-    list.sort_by(|a, b| {
-        b.peak_db
-            .total_cmp(&a.peak_db)
-            .then_with(|| a.start_ms.cmp(&b.start_ms))
-            .then_with(|| a.hz.cmp(&b.hz))
-    });
-    if list.len() > MAX_EVENTS_PER_ROW {
-        list.truncate(MAX_EVENTS_PER_ROW);
-    }
-}
-
-fn summarize_multi(tl: &SpectrumTimeline, h: usize) -> Vec<MultiRow> {
-    let mut rows = vec![MultiRow::default(); h];
-    let mut active: Vec<Option<BucketEvent>> = vec![None; BINS];
-    let mut prev_ms: Option<u64> = None;
-
-    for e in tl.entries() {
-        match e {
-            TimelineEntry::Gap(g) => {
-                // Never bridge or invent event duration across an acquisition gap.
-                for slot in &mut active {
-                    if let Some(ev) = slot.take() {
-                        push_bucket_event(&mut rows, h, ev);
-                    }
-                }
-                prev_ms = None;
-                let tick = |ns: u64| (ns / 1_000_000 / PERIOD) as usize;
-                for t in tick(g.start().as_ns())..tick(g.end().as_ns()) {
-                    rows[bucket(t, h)].gap = true;
-                }
-            }
-            TimelineEntry::Sweep(s) => {
-                let ms = s.timestamp().monotonic.as_ns() / 1_000_000;
-                if prev_ms.is_some_and(|p| p + PERIOD != ms) {
-                    for slot in &mut active {
-                        if let Some(ev) = slot.take() {
-                            push_bucket_event(&mut rows, h, ev);
-                        }
-                    }
-                }
-                prev_ms = Some(ms);
-                let j = bucket((ms / PERIOD) as usize, h);
-                for (i, b) in s.bins().iter().enumerate() {
-                    match b {
-                        BinSample::Missing => {
-                            rows[j].counts[1] += 1;
-                            if let Some(ev) = active[i].take() {
-                                push_bucket_event(&mut rows, h, ev);
-                            }
-                        }
-                        BinSample::Clipped(_) => {
-                            rows[j].counts[2] += 1;
-                            if let Some(ev) = active[i].take() {
-                                push_bucket_event(&mut rows, h, ev);
-                            }
-                        }
-                        BinSample::Value(db) => {
-                            rows[j].counts[0] += 1;
-                            if *db >= THRESHOLD {
-                                let hz = s.range().low().as_hz() + i as u64 * s.bin_width().as_hz();
-                                match &mut active[i] {
-                                    Some(ev) => {
-                                        ev.end_ms = ms;
-                                        ev.sweeps += 1;
-                                        if *db > ev.peak_db {
-                                            ev.peak_db = *db;
-                                        }
-                                    }
-                                    None => {
-                                        active[i] = Some(BucketEvent {
-                                            peak_db: *db,
-                                            start_ms: ms,
-                                            end_ms: ms,
-                                            sweeps: 1,
-                                            hz,
-                                            adjacent_gap: false,
-                                        });
-                                    }
-                                }
-                            } else if let Some(ev) = active[i].take() {
-                                push_bucket_event(&mut rows, h, ev);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for slot in &mut active {
-        if let Some(ev) = slot.take() {
-            push_bucket_event(&mut rows, h, ev);
-        }
-    }
-    for row in &mut rows {
-        if row.gap {
-            for ev in &mut row.events {
-                ev.adjacent_gap = true;
-            }
-        }
-    }
-    rows
-}
-
 fn draw_multi(
     tl: &SpectrumTimeline,
     cfg: RenderConfig,
-) -> Result<(FrameBuffer, Vec<MultiRow>), CoreError> {
-    let mut image = render_instrument(tl, cfg)?;
-    let (x, w) = plot_x_bounds(cfg.width);
-    let (y, h) = waterfall_y_bounds(cfg.height);
-    let rows = summarize_multi(tl, h as usize);
-    let palette = PaletteLut::cached(cfg.palette);
-    for (j, row) in rows.iter().enumerate() {
-        let Some(first) = row.events.first() else {
-            continue;
-        };
-        let c1 = palette
-            .sample((first.peak_db - cfg.scale.min_db) / (cfg.scale.max_db - cfg.scale.min_db));
-        let c2 = row.events.get(1).map(|second| {
-            palette
-                .sample((second.peak_db - cfg.scale.min_db) / (cfg.scale.max_db - cfg.scale.min_db))
-        });
-        for col in (x + w + 3)..(x + w + 9) {
-            let color = if col >= x + w + 7 {
-                c2.unwrap_or(c1)
-            } else {
-                c1
-            };
-            let off = ((y as usize + j) * cfg.width as usize + col as usize) * 3;
-            image.rgb[off..off + 3].copy_from_slice(&[color.r, color.g, color.b]);
-        }
-    }
-    Ok((image, rows))
+) -> Result<(FrameBuffer, FlashMarginSummary), CoreError> {
+    let mut marked_cfg = cfg;
+    marked_cfg.flash_margin_threshold_db = Some(THRESHOLD);
+    let (image, summary) = render_instrument_with_flash_margin(tl, marked_cfg)?;
+    let summary = summary.ok_or_else(|| {
+        CoreError::Render("missing flash margin summary when threshold is enabled".to_owned())
+    })?;
+    Ok((image, summary))
 }
 
 fn compare_overlap(seeds: std::ops::Range<usize>) -> Result<(), CoreError> {
@@ -587,9 +445,9 @@ fn compare_overlap(seeds: std::ops::Range<usize>) -> Result<(), CoreError> {
         for h in [100, 300, 600] {
             let cfg = config(h);
             let control = render_instrument(&quiet, cfg)?;
-            let (marked_quiet, quiet_rows) = draw_multi(&quiet, cfg)?;
+            let (marked_quiet, quiet_summary) = draw_multi(&quiet, cfg)?;
             assert_eq!(control.rgb, marked_quiet.rgb);
-            let false_marks: usize = quiet_rows.iter().map(|r| r.events.len()).sum();
+            let false_marks = quiet_summary.total_events();
             assert_eq!(false_marks, 0);
 
             let mut us = [[0u128; 3]; 3];
@@ -652,20 +510,29 @@ fn compare_overlap(seeds: std::ops::Range<usize>) -> Result<(), CoreError> {
                             }
                         }
                         _ => {
-                            let (im, rows) = black_box(draw_multi(&tl, cfg)?);
+                            let (im, summary) = black_box(draw_multi(&tl, cfg)?);
                             us[2][turn] = start.elapsed().as_micros();
                             if turn == 0 {
                                 let (x, w) = plot_x_bounds(WIDTH);
                                 let y = waterfall_y_bounds(cfg.height).0;
                                 for ev in &truth {
-                                    let j = bucket((ev.start_ms / PERIOD) as usize, h);
+                                    let start_ns = ev.start_ms * 1_000_000;
+                                    let end_ns = ev.end_ms * 1_000_000;
+                                    let j = timestamp_to_row(
+                                        start_ns,
+                                        summary.t_start_ns,
+                                        summary.t_end_ns,
+                                        h,
+                                    );
                                     let tick_off = ((y as usize + j) * WIDTH as usize
                                         + (x + w + 5) as usize)
                                         * 3;
                                     let tick_visible = im.rgb[tick_off..tick_off + 3]
                                         != control.rgb[tick_off..tick_off + 3];
-                                    let matched = rows[j].events.iter().find(|found| {
-                                        found.start_ms == ev.start_ms && found.hz == ev.hz
+                                    let matched = summary.inspect_row(j).and_then(|row| {
+                                        row.events.iter().find(|found| {
+                                            found.start_ns == start_ns && found.bin_low_hz == ev.hz
+                                        })
                                     });
                                     if let Some(found) = matched {
                                         if tick_visible {
@@ -681,7 +548,8 @@ fn compare_overlap(seeds: std::ops::Range<usize>) -> Result<(), CoreError> {
                                                 multi_gap_edge_hits += 1;
                                             }
                                         }
-                                        if found.sweeps != ev.sweeps || found.end_ms != ev.end_ms {
+                                        if found.sweep_count != ev.sweeps || found.end_ns != end_ns
+                                        {
                                             multi_duration_errors += 1;
                                         }
                                     }
@@ -716,6 +584,7 @@ fn main() -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seefi_core::flash_margin::FlashDurationClass;
     #[test]
     fn rendered_peaks_and_marks_are_visible() -> Result<(), CoreError> {
         compare(12..13, false)
@@ -766,13 +635,13 @@ mod tests {
                 let cfg = config(h);
                 let (plain, _) = draw(&tl, cfg, Method::Nearest)?;
                 let (_, single_rows) = draw(&tl, cfg, Method::Margin)?;
-                let (multi_im, multi_rows) = draw_multi(&tl, cfg)?;
-                let (quiet_im, quiet_rows) = draw_multi(&quiet, cfg)?;
+                let (multi_im, multi_summary) = draw_multi(&tl, cfg)?;
+                let (quiet_im, quiet_summary) = draw_multi(&quiet, cfg)?;
                 let quiet_plain = render_instrument(&quiet, cfg)?;
 
                 // Zero false marks on quiet controls and untouched plot RGB.
                 assert_eq!(quiet_im.rgb, quiet_plain.rgb);
-                assert_eq!(quiet_rows.iter().map(|r| r.events.len()).sum::<usize>(), 0);
+                assert_eq!(quiet_summary.total_events(), 0);
                 let (x, w) = plot_x_bounds(WIDTH);
                 for (a, b) in plain
                     .rgb
@@ -803,18 +672,27 @@ mod tests {
                         }
                     }
                     // Multi-event summary recovers every event with exact sweep count and no bridged gap.
-                    let found = multi_rows[j]
-                        .events
-                        .iter()
-                        .find(|e| e.start_ms == ev.start_ms && e.hz == ev.hz);
+                    let start_ns = ev.start_ms * 1_000_000;
+                    let end_ns = ev.end_ms * 1_000_000;
+                    let found = multi_summary.inspect_row(j).and_then(|row| {
+                        row.events
+                            .iter()
+                            .find(|e| e.start_ns == start_ns && e.bin_low_hz == ev.hz)
+                    });
                     assert!(
                         found.is_some(),
                         "missing {:?} at seed={seed} h={h}",
                         ev.kind
                     );
                     if let Some(found) = found {
-                        assert_eq!(found.sweeps, ev.sweeps);
-                        assert_eq!(found.end_ms, ev.end_ms);
+                        assert_eq!(found.sweep_count, ev.sweeps);
+                        assert_eq!(found.end_ns, end_ns);
+                        assert_eq!(found.bin_high_hz, ev.hz + STEP);
+                        if ev.sweeps == 1 {
+                            assert_eq!(found.duration_class, FlashDurationClass::SingleSweepFlash);
+                        } else {
+                            assert_eq!(found.duration_class, FlashDurationClass::ShortBurst);
+                        }
                         if ev.kind == TruthKind::GapEdge {
                             assert!(found.adjacent_gap);
                         }
@@ -824,15 +702,17 @@ mod tests {
                 assert_eq!(single_gap_edge, 0);
 
                 // Gap-split bursts remain two separate 3-sweep runs, never bridged.
-                let burst_events: Vec<&BucketEvent> = multi_rows
+                let burst_events: Vec<_> = multi_summary
+                    .rows
                     .iter()
                     .flat_map(|r| r.events.iter())
-                    .filter(|e| e.sweeps > 1)
+                    .filter(|e| e.sweep_count > 1)
                     .collect();
                 assert_eq!(burst_events.len(), 2);
                 for b in burst_events {
-                    assert_eq!(b.sweeps, 3);
-                    assert_eq!(b.end_ms - b.start_ms, 2 * PERIOD);
+                    assert_eq!(b.sweep_count, 3);
+                    assert_eq!(b.end_ns - b.start_ns, 2 * PERIOD * 1_000_000);
+                    assert_eq!(b.estimated_duration_ns, 3 * PERIOD * 1_000_000);
                 }
             }
         }
