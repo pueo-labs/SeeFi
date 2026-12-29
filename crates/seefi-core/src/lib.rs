@@ -14,6 +14,7 @@ pub mod array_phase;
 pub mod case_file;
 pub mod case_home;
 pub mod change_nav;
+pub mod change_query;
 pub mod csi;
 pub mod csi_bench;
 pub mod csi_detectors;

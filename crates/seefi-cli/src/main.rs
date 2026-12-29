@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bench_cmds;
+mod change_query_cmd;
 mod queue_cmd;
 mod readability_cmd;
 mod release_cmd;
@@ -100,6 +101,13 @@ fn print_help() {
     );
     println!(
         "  readability-study [--score <JSON>]      Verify canonical modality parity or score #3 viewer study"
+    );
+    println!("  ask-changes [--case-001 | --replay <META_JSON>] [--until-ms <MS>] [--json]");
+    println!(
+        "                                          Localize waterfall changes in time and frequency (#45)"
+    );
+    println!(
+        "  verify-change-query                     Verify #45 change localization and planted negative controls"
     );
     println!("  generate-fixture <canonical|faults> --out-dir <DIR>");
     println!(
@@ -2396,6 +2404,11 @@ fn main() -> ExitCode {
         Some("readability-study") => {
             exit_with("error", readability_cmd::cmd_readability_study(&args[1..]))
         }
+        Some("ask-changes") => exit_with("error", change_query_cmd::cmd_ask_changes(&args[1..])),
+        Some("verify-change-query") => exit_with(
+            "FAIL",
+            change_query_cmd::cmd_verify_change_query(&args[1..]),
+        ),
         Some("__mock-rti-mesh") => cmd_mock_rti_mesh(),
         Some("__mock-esp-csi") => cmd_mock_esp_csi(),
         Some("__mock-hackrf") => cmd_mock_hackrf(args.get(1).map_or("", String::as_str)),
