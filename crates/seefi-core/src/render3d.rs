@@ -252,6 +252,16 @@ struct Tri {
     write_z: bool,
 }
 
+struct ScalarTri {
+    s: [(f32, f32, f32); 3],
+    v: [f32; 3],
+    palette: PaletteKind,
+    inv_area: f32,
+    min_x: i32,
+    max_x: i32,
+    write_z: bool,
+}
+
 struct Line {
     x0: f32,
     y0: f32,
@@ -295,6 +305,7 @@ struct Backdrop {
 enum Shape {
     Backdrop(Backdrop),
     Tri(Tri),
+    ScalarTri(ScalarTri),
     Line(Line),
     Splat(Splat),
     Sphere(Sphere),
@@ -317,6 +328,7 @@ fn draw_bands(bands: Vec<Band<'_>>, shapes: &[Queued]) {
             match &q.shape {
                 Shape::Backdrop(b) => band.backdrop(b, y0, y1),
                 Shape::Tri(t) => band.tri(t, q.y0, y0, y1),
+                Shape::ScalarTri(t) => band.scalar_tri(t, q.y0, y0, y1),
                 Shape::Line(l) => band.line(l),
                 Shape::Splat(s) => band.splat(s, y0, y1),
                 Shape::Sphere(s) => band.sphere(s, y0, y1),
@@ -467,6 +479,97 @@ impl Band<'_> {
                                 (f32::from(self.rgb[o + 1]) * inv_a + g * alpha + 0.5) as u8;
                             self.rgb[o + 2] =
                                 (f32::from(self.rgb[o + 2]) * inv_a + b * alpha + 0.5) as u8;
+                        }
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                }
+                w0_row += dw0_dy;
+                w1_row += dw1_dy;
+            }
+        }
+    }
+
+    /// Rasterize an unlit scalar triangle by perspective-correct interpolation of `v in [0, 1]`
+    /// followed by direct LUT evaluation per pixel. Edge weights step from `top` for thread parity.
+    fn scalar_tri(&mut self, t: &ScalarTri, top: i32, y0: i32, y1: i32) {
+        let [s0, s1, s2] = t.s;
+        let [v0, v1, v2] = t.v;
+        let (inv_area, min_x, max_x) = (t.inv_area, t.min_x, t.max_x);
+        let lut = PaletteLut::cached(t.palette);
+
+        let dw0_dx = (s2.1 - s1.1) * inv_area;
+        let dw0_dy = (s1.0 - s2.0) * inv_area;
+        let dw1_dx = (s0.1 - s2.1) * inv_area;
+        let dw1_dy = (s2.0 - s0.0) * inv_area;
+
+        let start_x = (min_x as f32) + 0.5;
+        let start_y = (top as f32) + 0.5;
+        let mut w0_row = edge_fn(s1.0, s1.1, s2.0, s2.1, start_x, start_y) * inv_area;
+        let mut w1_row = edge_fn(s2.0, s2.1, s0.0, s0.1, start_x, start_y) * inv_area;
+
+        let iz0 = 1.0 / s0.2.max(0.05);
+        let iz1 = 1.0 / s1.2.max(0.05);
+        let iz2 = 1.0 / s2.2.max(0.05);
+        let diz1 = iz1 - iz0;
+        let diz2 = iz2 - iz0;
+
+        for _ in top..y0 {
+            w0_row += dw0_dy;
+            w1_row += dw1_dy;
+        }
+
+        let constant = (v0 - v1).abs() <= 1e-6 && (v0 - v2).abs() <= 1e-6;
+        if constant {
+            let c = lut.sample(v0);
+            for py in y0..=y1 {
+                let row_pix = self.row(py);
+                let mut w0 = w0_row;
+                let mut w1 = w1_row;
+                for px in min_x..=max_x {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                        let inv_z = iz0 + w1 * diz1 + w2 * diz2;
+                        let pix_idx = row_pix + (px as usize);
+                        if inv_z > self.zbuf[pix_idx] {
+                            if t.write_z {
+                                self.zbuf[pix_idx] = inv_z;
+                            }
+                            let o = pix_idx * 3;
+                            self.rgb[o] = c.r;
+                            self.rgb[o + 1] = c.g;
+                            self.rgb[o + 2] = c.b;
+                        }
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                }
+                w0_row += dw0_dy;
+                w1_row += dw1_dy;
+            }
+        } else {
+            let vz0 = v0 * iz0;
+            let dvz1 = v1 * iz1 - vz0;
+            let dvz2 = v2 * iz2 - vz0;
+            for py in y0..=y1 {
+                let row_pix = self.row(py);
+                let mut w0 = w0_row;
+                let mut w1 = w1_row;
+                for px in min_x..=max_x {
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                        let inv_z = iz0 + w1 * diz1 + w2 * diz2;
+                        let pix_idx = row_pix + (px as usize);
+                        if inv_z > self.zbuf[pix_idx] {
+                            if t.write_z {
+                                self.zbuf[pix_idx] = inv_z;
+                            }
+                            let v = (vz0 + w1 * dvz1 + w2 * dvz2) / inv_z.max(1e-7);
+                            let c = lut.sample(v);
+                            let o = pix_idx * 3;
+                            self.rgb[o] = c.r;
+                            self.rgb[o + 1] = c.g;
+                            self.rgb[o + 2] = c.b;
                         }
                     }
                     w0 += dw0_dx;
@@ -769,6 +872,49 @@ impl Canvas3D {
         let sc2 = scale_rgb(c2, shade);
 
         self.raster_tri_z(s0, sc0, s1, sc1, s2, sc2, 1.0, true);
+    }
+
+    /// Rasterize an opaque Z-buffered unlit scalar-mapped triangle using pre-projected screen coords.
+    ///
+    /// Interpolates the normalized scalar `v in [0, 1]` perspective-correctly across the triangle
+    /// and evaluates `PaletteLut` directly per pixel without studio lighting or specular shading.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tri_projected_scalar(
+        &mut self,
+        s0: (f32, f32, f32),
+        v0: f32,
+        s1: (f32, f32, f32),
+        v1: f32,
+        s2: (f32, f32, f32),
+        v2: f32,
+        palette: PaletteKind,
+    ) {
+        let area = edge_fn(s0.0, s0.1, s1.0, s1.1, s2.0, s2.1);
+        if !area.is_finite() || area.abs() < 0.05 {
+            return;
+        }
+        let min_x = (s0.0.min(s1.0).min(s2.0).floor() as i32).max(self.vp_x);
+        let max_x = (s0.0.max(s1.0).max(s2.0).ceil() as i32).min(self.vp_x + self.vp_w - 1);
+        let min_y = (s0.1.min(s1.1).min(s2.1).floor() as i32).max(self.vp_y);
+        let max_y = (s0.1.max(s1.1).max(s2.1).ceil() as i32).min(self.vp_y + self.vp_h - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let cost = i64::from(max_x - min_x + 1) * i64::from(max_y - min_y + 1);
+        self.queue(
+            min_y,
+            max_y,
+            cost,
+            Shape::ScalarTri(ScalarTri {
+                s: [s0, s1, s2],
+                v: [v0.clamp(0.0, 1.0), v1.clamp(0.0, 1.0), v2.clamp(0.0, 1.0)],
+                palette,
+                inv_area: 1.0 / area,
+                min_x,
+                max_x,
+                write_z: true,
+            }),
+        );
     }
 
     /// Rasterize an opaque Z-buffered Gouraud-shaded triangle with studio Lambertian lighting.
@@ -1735,6 +1881,7 @@ pub fn draw_universal_help_overlay(fb: &mut FrameBuffer, mode_index: usize, pale
     fb.hline(x + 16, x + card_w - 16, y + 36, border_col);
 
     let mode_note = match mode_index {
+        1 => "Mode 2: [V] Studio/Calibrated · CLICK inspect exact bin",
         2 => "Mode 3: [V] 2D · [L] beams · [X] speed · [R] restart demo",
         5 => "Sweep 3D Wi-Fi Holography ASM focus depth R (1.10 - 2.90 m)",
         6 => "Mode 7: [C] cycle CAF (PRE-ECA/ECA/CLEAN) · [F] cycle fixture",
@@ -1886,12 +2033,27 @@ mod tests {
                 let mut p = || Vec3::new(next() * 8.0 - 4.0, next() * 8.0 - 4.0, next() * 3.0);
                 let (a, b, d, e) = (p(), p(), p(), p());
                 let col = |v: Vec3| Rgb8::new((v.x * 60.0) as u8, (v.z * 80.0) as u8, 160);
-                match i % 5 {
+                match i % 6 {
                     0 => c.draw_tri_lit(a, col(a), b, col(b), d, col(d), 0.7, 0.4),
                     1 => c.draw_line_3d_thick(a, b, col(d), 0.8, 0.02),
                     2 => c.draw_quad_alpha(a, b, d, e, col(a), 0.35),
                     3 => c.draw_volumetric_splat(a, 1.2, col(b), 0.4),
-                    _ => c.draw_sphere_3d(a, 0.3, col(b), 0.5),
+                    4 => c.draw_sphere_3d(a, 0.3, col(b), 0.5),
+                    _ => {
+                        if let (Some(sa), Some(sb), Some(sd)) =
+                            (c.project(a), c.project(b), c.project(d))
+                        {
+                            c.draw_tri_projected_scalar(
+                                sa,
+                                (a.z / 3.0).clamp(0.0, 1.0),
+                                sb,
+                                (b.z / 3.0).clamp(0.0, 1.0),
+                                sd,
+                                (d.z / 3.0).clamp(0.0, 1.0),
+                                PaletteKind::RadioLight,
+                            );
+                        }
+                    }
                 }
                 if i == 300 {
                     c.fb().fill_rect(20, 60, 90, 40, Rgb8::new(9, 9, 9));

@@ -47,7 +47,7 @@ use seefi_core::scene_holography::{Holography3DConfig, render_canonical_holograp
 use seefi_core::scene_localize::{Localize3DConfig, render_canonical_emitters_3d};
 use seefi_core::scene_radar::{Radar3DConfig, render_canonical_radar_3d};
 use seefi_core::scene_rti::{Rti3DConfig, render_canonical_rti_3d, render_rti_3d};
-use seefi_core::scene_terrain::{Terrain3DConfig, render_terrain_3d};
+use seefi_core::scene_terrain::{Terrain3DConfig, TerrainViewMode, render_terrain_3d};
 use seefi_core::sha256::sha256_hex;
 use seefi_core::sigmf::{SigmfConfig, import_sigmf};
 use seefi_core::spectrum::{
@@ -120,7 +120,7 @@ fn print_help() {
         "            [--yaw DEG] [--pitch DEG] [--time-s SEC] [--focus-m R] [--fixture rotor|pendulum|dual|null]"
     );
     println!(
-        "            [--stage pre-eca|post-eca|post-clean] [--auto-scale] [--width W] [--height H] [--mono]"
+        "            [--stage pre-eca|post-eca|post-clean] [--auto-scale] [--calibrated] [--no-contours] [--width W] [--height H] [--mono]"
     );
     println!("                                          Render pure-Rust 3D visualization still");
     println!(
@@ -771,6 +771,12 @@ fn cmd_render_3d(args: &[String]) -> Result<(), String> {
                 palette,
                 ..Terrain3DConfig::default()
             };
+            if flags.iter().any(|f| f == "--calibrated") {
+                cfg.view_mode = TerrainViewMode::Calibrated;
+            }
+            if flags.iter().any(|f| f == "--no-contours") {
+                cfg.show_contours = false;
+            }
             if auto_scale {
                 cfg.scale.locked = false;
             }
