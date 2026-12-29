@@ -465,3 +465,48 @@ fn cli_verifies_release_manifest_legacy_and_refuses_unlinked_strict_pq() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_verifies_sealed_motion_queue_plan_offline() {
+    let plan_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/sealed-motion-queue.json");
+    let out = seefi_cmd()
+        .arg("verify-sealed-queue")
+        .arg(&plan_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("issue=#23"), "{stdout}");
+    assert!(stdout.contains("ready=0/4"), "{stdout}");
+    assert!(stdout.contains("decision=NO-GO"), "{stdout}");
+    assert!(stdout.contains("unseen_opened=false"), "{stdout}");
+    assert!(stdout.contains("brescia_retained=true"), "{stdout}");
+
+    // Tampered plan that disables Brescia retention must fail closed.
+    let tmp = env::temp_dir().join(format!("seefi-sealed-queue-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let bad_plan = tmp.join("bad-queue.json");
+    let raw = fs::read_to_string(&plan_path).unwrap();
+    let tampered = raw.replace(
+        "\"brescia_rule_retained\": true",
+        "\"brescia_rule_retained\": false",
+    );
+    fs::write(&bad_plan, tampered).unwrap();
+
+    let bad_out = seefi_cmd()
+        .arg("verify-sealed-queue")
+        .arg(&bad_plan)
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(stderr.contains("brescia_rule_retained=true"), "{stderr}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
