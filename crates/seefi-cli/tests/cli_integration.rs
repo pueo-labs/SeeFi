@@ -581,3 +581,111 @@ fn cli_runs_readability_study_parity_and_scores_offline_json() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_render_opt_in_flash_margin_reports_duration_honestly_and_rejects_bad_threshold() {
+    let tmp = env::temp_dir().join(format!("seefi-flash-margin-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let generated = seefi_cmd()
+        .args(["generate-fixture", "canonical", "--out-dir"])
+        .arg(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let meta = tmp.join("seefi_canonical_v1.seefi-meta.json");
+    let plain_png = tmp.join("plain.png");
+    let quiet_margin_png = tmp.join("quiet_margin.png");
+    let active_margin_png = tmp.join("active_margin.png");
+
+    let plain = seefi_cmd()
+        .arg("render")
+        .arg(&meta)
+        .args(["--out"])
+        .arg(&plain_png)
+        .args(["--width", "640", "--height", "420"])
+        .output()
+        .unwrap();
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(!plain_out.contains("flash-margin:"), "{plain_out}");
+
+    // Negative control: threshold above every signal in canonical fixture emits 0 events and identical PNG.
+    let quiet = seefi_cmd()
+        .arg("render")
+        .arg(&meta)
+        .args(["--out"])
+        .arg(&quiet_margin_png)
+        .args([
+            "--width",
+            "640",
+            "--height",
+            "420",
+            "--flash-margin-db",
+            "-10",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        quiet.status.success(),
+        "{}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+    let quiet_out = String::from_utf8_lossy(&quiet.stdout);
+    assert!(quiet_out.contains("flash-margin:"), "{quiet_out}");
+    assert!(quiet_out.contains("events=0"), "{quiet_out}");
+    assert_eq!(
+        fs::read(&plain_png).unwrap(),
+        fs::read(&quiet_margin_png).unwrap(),
+        "0-event flash margin must leave rendered PNG byte-for-byte identical"
+    );
+
+    // Active threshold locates events with explicit row-span duration honesty.
+    let active = seefi_cmd()
+        .arg("render")
+        .arg(&meta)
+        .args(["--out"])
+        .arg(&active_margin_png)
+        .args([
+            "--width",
+            "640",
+            "--height",
+            "420",
+            "--flash-margin-db",
+            "-55",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        active.status.success(),
+        "{}",
+        String::from_utf8_lossy(&active.stderr)
+    );
+    let active_out = String::from_utf8_lossy(&active.stdout);
+    assert!(active_out.contains("flash-margin:"), "{active_out}");
+    assert!(active_out.contains("row_span="), "{active_out}");
+    assert!(active_out.contains("dBFS (uncal)"), "{active_out}");
+
+    // Negative control: non-finite threshold fails closed.
+    let bad = seefi_cmd()
+        .arg("render")
+        .arg(&meta)
+        .args(["--out"])
+        .arg(&quiet_margin_png)
+        .args(["--flash-margin-db", "NaN"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "NaN threshold must fail closed");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

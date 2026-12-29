@@ -105,15 +105,47 @@ bounded multi-event margin summary (`MAX_EVENTS_PER_ROW = 8`) recovered all 168
 of 168 events at 100, 300 and 600 rows with exact contiguous-sweep durations
 (10 ms for 1-sweep flashes and two separate 30 ms bursts across the gap, with
 zero invented duration across gaps and zero events attributed to missing or
-clipped cells). Multi-margin p95 overhead was +7.4% at 600 rows and +19.5% at
-100 rows on this shared Windows host, while the 300-row p95 (+27.4% on seed 23
-under concurrent local builds) exceeded 20% and needs an idle-host check before
-changing the default viewer.
+clipped cells).
+
+## Core library API, duration honesty and redraw overhead
+
+The multi-event margin summary and right-gutter tick overlay now live in
+`seefi_core::flash_margin` (`summarize_flash_margin`, `draw_flash_margin_overlay`,
+and opt-in `RenderConfig::flash_margin_threshold_db` via
+`render_instrument_with_flash_margin`), with an opt-in CLI flag
+`seefi render <META_JSON> --out <PNG> --flash-margin-db <DB>`. Default
+rendering keeps `flash_margin_threshold_db: None` so existing desktop and
+browser outputs stay byte-for-byte unchanged.
+
+Each retained `FlashEvent` records exact monotonic `start_ns`, `end_ns`,
+`peak_ts_ns`, `sweep_count`, `estimated_duration_ns`, the enclosing display
+`row_span_ns`, half-open `[bin_low_hz, bin_high_hz)`, `adjacent_gap`, and a
+`FlashDurationClass` (`SingleSweepFlash`, `ShortBurst`, `SustainedRun`) so
+inspection readouts distinguish a 10 ms flash from a 220 ms pixel row. Row
+overflow past `MAX_EVENTS_PER_ROW` increments `truncated_events` instead of
+dropping events silently.
+
+With a single-pass quiet-sweep fast path (outlined cold event-start helper,
+monotonic row-bound caching, and cached frequency-zoom window), three
+consecutive release passes of `flash --overlap` on held-out seeds 12 through 23
+(Windows Ryzen 9 5950X, 168 of 168 events, 0 duration errors, 0 false marks,
+untouched plot RGB) measured:
+
+| Rows | Quiet-window Ordinary p50 / p95 | Quiet-window Multi p50 / p95 | Quiet-window p50 / p95 overhead | Loaded-host p95 overhead range (3 runs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 1,175 / 1,189 us | 1,332 / 1,356 us | +13.4% / +14.0% | +14.0% to +15.4% |
+| 300 | 1,846 / 1,897 us | 2,002 / 2,057 us | +8.5% / +8.4% | +8.4% to +30.2% |
+| 600 | 2,867 / 2,903 us | 3,024 / 3,073 us | +5.5% / +5.9% | +5.9% to +19.6% |
+
+The added work stays roughly constant at +156 to +170 us across all three
+heights (+5.9% to +14.0% p95 during quiet windows, well below the 20% ceiling),
+though one concurrent-build spike on this shared Windows host still pushed a
+loaded 300-row pass to +30.2%.
 
 ## What would change the decision
 
-Measure multi-margin p95 redraw overhead on an idle target machine (especially
-at 100 and 300 rows) and run an independent reader check confirming people can
-return to the exact sweep and bin and distinguish a 10 ms flash from a sustained
-signal without extending either across a gap. Pixel changes alone cannot
-establish a tenfold improvement for readers.
+Confirm p95 redraw overhead on a dedicated idle target machine (especially at
+100 and 300 rows) and run an independent human reader check confirming people
+can return to the exact sweep and bin and distinguish a 10 ms flash from a
+sustained signal without extending either across a gap. Pixel changes and
+automated readouts alone cannot establish a tenfold improvement for readers.

@@ -18,6 +18,9 @@ use std::time::Instant;
 
 use crate::csi::MotionVerdict;
 use crate::error::CoreError;
+use crate::flash_margin::{
+    FlashMarginSummary, draw_flash_margin_overlay, summarize_flash_margin_with_bounds,
+};
 use crate::font::{dist_sq_point_to_segment, draw_text_aa, measure_text};
 use crate::palette::{PaletteKind, PaletteLut, Rgb8, nearest_u8, tokens};
 use crate::provenance::{DetectorMode, SourceKind};
@@ -113,6 +116,10 @@ pub struct RenderConfig {
     pub show_help_overlay: bool,
     /// Optional separate text-only Track 2 CSI strip (`None` for pure Track 1 spectrum).
     pub csi_strip: Option<CsiStripStatus>,
+    /// Optional finite threshold (in the timeline's declared power unit) enabling the opt-in
+    /// peak-preserving right-margin flash ticks and exact cell-inspection summary (#47).
+    /// `None` by default so ordinary rendering stays byte-for-byte unchanged.
+    pub flash_margin_threshold_db: Option<f32>,
 }
 
 impl Default for RenderConfig {
@@ -129,6 +136,7 @@ impl Default for RenderConfig {
             freq_view: None,
             show_help_overlay: false,
             csi_strip: None,
+            flash_margin_threshold_db: None,
         }
     }
 }
@@ -609,6 +617,16 @@ pub fn render_instrument(
     timeline: &SpectrumTimeline,
     config: RenderConfig,
 ) -> Result<FrameBuffer, CoreError> {
+    render_instrument_with_flash_margin(timeline, config).map(|(fb, _)| fb)
+}
+
+/// Render the signature SeeFi instrument screen and, when `config.flash_margin_threshold_db`
+/// is `Some(threshold_db)`, also compute and paint the opt-in peak-preserving right-margin
+/// ticks plus return the exact duration-honest `FlashMarginSummary` (#47).
+pub fn render_instrument_with_flash_margin(
+    timeline: &SpectrumTimeline,
+    config: RenderConfig,
+) -> Result<(FrameBuffer, Option<FlashMarginSummary>), CoreError> {
     if config.width < 320 || config.height < 240 {
         return Err(CoreError::Render(
             "viewport must be at least 320x240 pixels".to_owned(),
@@ -1654,6 +1672,27 @@ pub fn render_instrument(
     }
 
     // -------------------------------------------------------------------------
+    // 7b. OPT-IN PEAK-PRESERVING RIGHT-MARGIN FLASH TICKS (#47)
+    // -------------------------------------------------------------------------
+    let flash_summary = if let Some(threshold_db) = config.flash_margin_threshold_db {
+        let horizon_ns = horizon_ms.map(|ms| ms.saturating_mul(1_000_000));
+        let summary = summarize_flash_margin_with_bounds(
+            timeline,
+            horizon_ns,
+            config.freq_view,
+            wf_h as usize,
+            t_start_ns,
+            t_end_ns,
+            cadence_ns,
+            threshold_db,
+        )?;
+        draw_flash_margin_overlay(&mut fb, config, &summary);
+        Some(summary)
+    } else {
+        None
+    };
+
+    // -------------------------------------------------------------------------
     // 8. KEYBOARD HELP OVERLAY (? OR H)
     // -------------------------------------------------------------------------
     if config.show_help_overlay {
@@ -1754,7 +1793,7 @@ pub fn render_instrument(
         }
     }
 
-    Ok(fb)
+    Ok((fb, flash_summary))
 }
 
 /// Export a publication-grade vector SVG of the 1D frequency trace, Max-Hold envelope, and peak markers.

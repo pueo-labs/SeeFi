@@ -26,6 +26,7 @@ pub mod field_csi;
 pub mod field_people;
 pub mod field_rti;
 pub mod fixture;
+pub mod flash_margin;
 pub mod font;
 pub mod fresnel;
 pub mod hackrf_bench;

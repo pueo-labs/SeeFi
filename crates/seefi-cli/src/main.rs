@@ -37,7 +37,8 @@ use seefi_core::palette::PaletteKind;
 use seefi_core::provenance::{DetectorMode, GainConfig, SourceKind};
 use seefi_core::radar::{CafDisplayStage, RadarFixtureKind, verify_passive_radar_gates};
 use seefi_core::render::{
-    RenderConfig, ScaleBounds, render_ascii_preview, render_instrument, render_trace_svg,
+    RenderConfig, ScaleBounds, render_ascii_preview, render_instrument,
+    render_instrument_with_flash_margin, render_trace_svg,
 };
 use seefi_core::replay::{read_paired_replay, write_paired_replay};
 use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
@@ -126,7 +127,7 @@ fn print_help() {
     );
     println!("  render <META_JSON> --out <PNG|SVG> [--mono] [--rms] [--auto-scale]");
     println!(
-        "         [--width W] [--height H] [--freeze-ms MS] [--cursor-mhz MHZ] [--zoom-mhz LO:HI]"
+        "         [--width W] [--height H] [--freeze-ms MS] [--cursor-mhz MHZ] [--zoom-mhz LO:HI] [--flash-margin-db DB]"
     );
     println!(
         "                                          Render bit-exact headless instrument still"
@@ -694,6 +695,15 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
         }
         cfg.cursor_freq_hz = Some((mhz * 1_000_000.0).round() as u64);
     }
+    if let Some(db_str) = parse_flag_value(flags, "--flash-margin-db") {
+        let db = db_str
+            .parse::<f32>()
+            .map_err(|_| format!("invalid --flash-margin-db '{db_str}'"))?;
+        if !db.is_finite() {
+            return Err(format!("invalid --flash-margin-db '{db_str}'"));
+        }
+        cfg.flash_margin_threshold_db = Some(db);
+    }
 
     let tl = read_paired_replay(&meta).map_err(|e| e.to_string())?;
     if let Some(parent) = out_path.parent()
@@ -713,7 +723,8 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
         fs::write(&out_path, svg.as_bytes()).map_err(|e| e.to_string())?;
         println!("rendered {} (svg, sha256={digest})", out_path.display());
     } else {
-        let fb = render_instrument(&tl, cfg).map_err(|e| e.to_string())?;
+        let (fb, flash_summary) =
+            render_instrument_with_flash_margin(&tl, cfg).map_err(|e| e.to_string())?;
         let png = fb.to_png_bytes();
         let digest = sha256_hex(&png);
         fs::write(&out_path, &png).map_err(|e| e.to_string())?;
@@ -724,6 +735,30 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             fb.height,
             png.len()
         );
+        if let Some(summary) = flash_summary {
+            let unit = summary.calibration.power_unit();
+            let row_ms = (summary.row_span_ns as f64) / 1_000_000.0;
+            println!(
+                "flash-margin: threshold={:.1} {} rows={} row_span={row_ms:.1} ms events={} truncated={} cells=(measured={}, missing={}, clipped={})",
+                summary.threshold_db,
+                unit.display_label(),
+                summary.row_count,
+                summary.total_events(),
+                summary.total_truncated_events(),
+                summary.total_measured_cells(),
+                summary.total_missing_cells(),
+                summary.total_clipped_cells(),
+            );
+            for row in &summary.rows {
+                for ev in &row.events {
+                    println!(
+                        "  row {:>4}: {}",
+                        row.row_index,
+                        ev.format_inspection_readout(unit, &summary.calibration)
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
