@@ -10,6 +10,7 @@ use seefi_core::case_file::Case;
 use seefi_core::case_home::{
     HomeCase, export_custom_walkby_csv, generate_busy_evening_scenario, simulate_custom_walkby,
 };
+use seefi_core::change_nav::{ChangeTimeline, DEFAULT_ACTIVITY_THRESHOLD_DB};
 use seefi_core::error::CoreError;
 use seefi_core::fixture::generate_canonical_v1;
 use seefi_core::hackrf_sweep::{HackRfSweepImportConfig, import_hackrf_sweep_csv};
@@ -85,6 +86,30 @@ impl Viewer {
         let mut viewer = Self::new(timeline)?;
         viewer.scale = ScaleBounds::default();
         Ok((viewer, case))
+    }
+
+    /// Construct a viewer directly from an in-memory synthetic `SpectrumTimeline` with locked scale.
+    pub fn from_synthetic(timeline: SpectrumTimeline) -> Result<Self, CoreError> {
+        let mut viewer = Self::new(timeline)?;
+        viewer.scale = ScaleBounds::default();
+        Ok(viewer)
+    }
+
+    /// Borrow the underlying `SpectrumTimeline`.
+    #[must_use]
+    pub const fn timeline(&self) -> &SpectrumTimeline {
+        &self.timeline
+    }
+
+    /// Derive the bounded three-level change timeline up to `until_ms` from the exact same bins and gaps.
+    #[must_use]
+    pub fn change_timeline(&self, until_ms: Option<u64>) -> ChangeTimeline {
+        let threshold_db = if self.scale == ScaleBounds::default() {
+            DEFAULT_ACTIVITY_THRESHOLD_DB
+        } else {
+            self.scale.min_db + 0.35 * (self.scale.max_db - self.scale.min_db)
+        };
+        ChangeTimeline::from_timeline(&self.timeline, until_ms, threshold_db)
     }
 
     /// Frequency and moment at a point of the waterfall, if the point is inside it.
@@ -1087,6 +1112,90 @@ pub mod exports {
             }
             -1.0
         })
+    }
+
+    /// Bounded three-level waterfall change timeline JSON (overview, time intervals, frequency bands).
+    ///
+    /// During Case 001, entries are strictly capped at `scene().until_ms` so future scenes never leak.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_nav_timeline_json() -> u32 {
+        run(|p| {
+            let until = p.case.as_ref().map(|c| c.scene().until_ms);
+            Ok(viewer(p)?.change_timeline(until).to_json())
+        })
+    }
+
+    /// Short on-demand comparison of change interval `interval_index` with intervals on either side.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_nav_compare(interval_index: u32) -> u32 {
+        run(|p| {
+            let until = p.case.as_ref().map(|c| c.scene().until_ms);
+            let nav = viewer(p)?.change_timeline(until);
+            nav.compare_interval(interval_index as usize)
+                .ok_or_else(|| CoreError::Format("no change interval at that index".to_owned()))
+        })
+    }
+
+    /// Find the change-interval index covering `ms`, or `-1` if no recording is open.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_nav_find_interval(ms: f64) -> i32 {
+        PAGE.with_borrow(|p| {
+            let Some(v) = p.viewer.as_ref() else {
+                return -1;
+            };
+            let until = p.case.as_ref().map(|c| c.scene().until_ms);
+            let nav = v.change_timeline(until);
+            nav.interval_at_ms(ms.max(0.0) as u64)
+                .map_or(-1, |idx| idx as i32)
+        })
+    }
+
+    /// Jump to an exact `(row_index, bin)` cell on the waterfall canvas (0 selects peak) and save a bookmark.
+    ///
+    /// When `submit != 0` during a Case 001 tap scene, submits the exact cell or gap as a clue tap.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_nav_jump(row_index: u32, bin: u32, submit: u32) -> u32 {
+        let point = PAGE.with_borrow_mut(|p| {
+            let until = p.case.as_ref().map(|c| c.scene().until_ms);
+            if submit != 0 {
+                let scene = p.case.as_ref()?.scene();
+                if !scene.buttons.is_empty() {
+                    return None;
+                }
+            }
+            let v = p.viewer.as_mut()?;
+            let nav = v.change_timeline(until);
+            let cell = nav.inspect_cell(&v.timeline, row_index as usize, bin as usize)?;
+            if submit != 0 && cell.center_hz.is_none() && cell.gap_until_ms.is_none() {
+                return None;
+            }
+            if submit == 0 {
+                p.bookmark.get_or_insert(Bookmark {
+                    ms: v.at_ms,
+                    span: v.view,
+                    cursor: v.cursor_hz,
+                });
+                v.view = (v.full.low().as_hz(), v.full.high().as_hz());
+                v.cursor_hz = cell.center_hz;
+                v.seek(cell.gap_until_ms.unwrap_or(cell.ms));
+                p.text = cell.text;
+            }
+            Some((cell.ms, cell.center_hz, cell.gap_until_ms))
+        });
+        match point {
+            None => 0,
+            Some((ms, Some(hz), _)) if submit != 0 => play(|case, _| case.tap(case.who(hz, ms))),
+            Some((_, None, Some(_))) if submit != 0 => {
+                play(|case, _| case.tap(seefi_core::case_file::Suspect::Gap))
+            }
+            Some(_) => 1,
+        }
+    }
+
+    /// Restore the time, zoom, and cursor saved before the first change-timeline inspection.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn seefi_nav_return() -> f64 {
+        seefi_case_return()
     }
 
     /// Text description of the open recording.

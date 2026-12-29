@@ -33,10 +33,11 @@ input[type="text"] { width:100%; padding:0 8px; }
 #case h2 { margin:0 0 4px; font-size:12px; letter-spacing:.08em; color:var(--amber); font-weight:600; }
 #case p { margin:0 0 4px; max-width:68ch; font-size:15px; }
 #remark { color:var(--amber); min-height:1.3em; font-weight:600; }
-#rows { grid-column:1 / -1; padding:6px 0 0; margin-top:8px; }
+#rows { padding:8px 12px; border-bottom:1px solid var(--line); background:#181c22; }
 #rows select { max-width:100%; }
 #rows .group { margin:6px 0; }
-#rowInfo { font-variant-numeric:tabular-nums; }
+#rowInfo { font-variant-numeric:tabular-nums; margin:6px 0 0; }
+#navOverview { margin:6px 0; color:var(--muted); font-size:13px; }
 #choices { display:flex; flex-wrap:wrap; gap:8px; }
 #choices button:first-child:not(.quiet) { border-color:var(--amber); }
 .quiet { border-color:transparent; background:none; color:var(--muted); text-decoration:underline; padding-left:0; }
@@ -106,25 +107,48 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
   <div id="story" aria-live="polite" tabindex="-1"></div>
   <p id="remark" role="status"></p>
   <div id="choices"></div>
-  <details id="rows" hidden>
-    <summary>Explore the waterfall by time</summary>
-    <p id="rowCount"></p>
-    <p>Changes mark a shift of at least 10 percentage points in bins at or above -75 dBFS, or a break in coverage.</p>
+</section>
+<details id="rows" hidden>
+  <summary>Explore waterfall changes (keyboard timeline)</summary>
+  <p id="navOverview"></p>
+  <div class="group" role="group" aria-label="Navigation direction">
+    <button id="dirTime" type="button" aria-pressed="true">Time first (intervals)</button>
+    <button id="dirFreq" type="button" aria-pressed="false">Frequency first (sub-bands)</button>
+  </div>
+  <div id="timeNavPanel">
     <div class="group">
       <button id="priorRow" type="button">Previous change</button>
       <button id="nextRow" type="button">Next change</button>
+      <button id="compareRow" type="button">Compare neighbors</button>
       <button id="currentRow" type="button">Find current time</button>
     </div>
     <div class="group">
-      <select id="sweeps" aria-label="Sweep or gap"></select>
-      <label>Bin (0 for peak) <input type="number" id="bin" min="0" max="704" step="1" value="0"></label>
-      <button id="inspectRow" type="button">Show on waterfall</button>
-      <button id="tryRow" type="button">Try this cell</button>
+      <select id="intervals" aria-label="Change interval or gap"></select>
+      <button id="inspectInterval" type="button">Show on waterfall</button>
+      <button id="tryRow" type="button" hidden>Try this cell</button>
       <button id="restoreRow" type="button" disabled>Return to view</button>
     </div>
-    <p id="rowInfo" role="status"></p>
+  </div>
+  <div id="freqNavPanel" hidden>
+    <div class="group">
+      <button id="priorBand" type="button">Previous sub-band</button>
+      <button id="nextBand" type="button">Next sub-band</button>
+      <select id="bands" aria-label="Frequency sub-band"></select>
+      <button id="inspectBand" type="button">Show peak on waterfall</button>
+      <button id="restoreBand" type="button" disabled>Return to view</button>
+    </div>
+  </div>
+  <details id="exactCellDetails">
+    <summary>Exact sweep and bin readout</summary>
+    <p id="rowCount" class="hint"></p>
+    <div class="group">
+      <select id="sweeps" aria-label="Sweep or gap"></select>
+      <label>Bin (0 for peak) <input type="number" id="bin" min="0" max="4096" step="1" value="0"></label>
+      <button id="inspectRow" type="button">Show cell on waterfall</button>
+    </div>
   </details>
-</section>
+  <p id="rowInfo" role="status"></p>
+</details>
 <div id="workspace">
   <main>
     <canvas id="view" tabindex="0" role="img" aria-label="Radio spectrum or home floorplan view. The Description section has text details."></canvas>
@@ -270,7 +294,8 @@ body.drop main::after { content:"Drop the recording, room.json, or mesh CSV here
     <dt>↑ ↓</dt><dd>Later or earlier, or tilt the 3D view</dd>
     <dt>+ − 0</dt><dd>Zoom in, zoom out, show all</dd>
     <dt>1 2 3 M</dt><dd>Waterfall, 3D, Home Map, monochrome</dd>
-    <dt>C</dt><dd>In Movie night, move from the waterfall to its current sweep or gap</dd>
+    <dt>C</dt><dd>Move focus from the waterfall to its current change interval or sub-band</dd>
+    <dt>[ ] K B</dt><dd>On the waterfall: previous/next change, compare neighbors, return to prior view</dd>
     <dt>Space</dt><dd>Play or pause</dd>
     <dt>?</dt><dd>This help</dd>
   </dl>
@@ -509,6 +534,7 @@ function shown(name) {
   syncSliderBounds();
   say(name);
   seek(endMs());
+  listNavTimeline();
 }
 function example() {
   if (guard(() => core.seefi_example())) {
@@ -556,72 +582,175 @@ function busyEvening() {
     setPlaying(true);
   });
 }
-let sweeps = [], mayTry = false;
-function listSweeps() {
-  $("rows").hidden = !inCase || mode !== 0;
-  if ($("rows").hidden || !guard(() => core.seefi_case_rows())) return;
-  sweeps = text().split("\n").map(line => {
-    const [ms, flag, gapUntil, label, info] = line.split("\t");
-    return { ms: Number(ms), gapUntil: Number(gapUntil), changed: flag === "1", label, info };
-  });
-  $("rowCount").textContent = "Synthetic, uncalibrated. " + sweeps.length + " entries through " +
-    core.seefi_case_until_ms() + " ms, including gaps when present.";
-  $("sweeps").replaceChildren(...sweeps.map(row => new Option(row.label)));
-  $("restoreRow").disabled = true;
-  $("bin").value = 0;
-  findSweep();
+let sweeps = [], navData = null, navDir = "time", mayTry = false;
+let activeTarget = { row: 0, bin: 0, isGap: false };
+function setNavDir(dir) {
+  navDir = dir;
+  $("dirTime").setAttribute("aria-pressed", dir === "time");
+  $("dirFreq").setAttribute("aria-pressed", dir === "freq");
+  $("timeNavPanel").hidden = dir !== "time";
+  $("freqNavPanel").hidden = dir !== "freq";
 }
-function findSweep() {
-  const index = sweeps.findLastIndex(row => row.ms <= at);
-  selectSweep(Math.max(index, 0));
+function setReturnEnabled(on) {
+  $("restoreRow").disabled = !on;
+  $("restoreBand").disabled = !on;
 }
-function selectSweep(index) {
-  const row = sweeps[index];
-  if (!row) return;
-  $("sweeps").selectedIndex = index;
-  $("bin").value = 0;
-  $("rowInfo").textContent = row.label + ". " + row.info;
-  const gap = row.gapUntil > 0;
+function syncTryButton() {
+  $("tryRow").hidden = !inCase;
   $("tryRow").disabled = !mayTry;
-  $("tryRow").textContent = gap ? "Try this gap" : "Try this cell";
-  $("bin").disabled = gap;
+  $("tryRow").textContent = activeTarget.isGap ? "Try this gap" : "Try this cell";
 }
-function changeSweep(direction) {
-  const i = $("sweeps").selectedIndex;
-  for (let j = i + direction; j >= 0 && j < sweeps.length; j += direction) {
-    if (sweeps[j].changed) { selectSweep(j); return; }
+function listNavTimeline() {
+  $("rows").hidden = !open || mode !== 0;
+  if ($("rows").hidden) return;
+  if (!guard(() => core.seefi_nav_timeline_json())) return;
+  try { navData = JSON.parse(text()); } catch { navData = null; return; }
+  $("navOverview").textContent = navData.overview.summary;
+  $("intervals").replaceChildren(...navData.intervals.map(iv => new Option(iv.label)));
+  $("bands").replaceChildren(...navData.bands.map(b => new Option(b.label)));
+  $("bin").max = String(Math.max(1, navData.overview.bin_count || 704));
+  $("bin").value = 0;
+  setReturnEnabled(false);
+  $("tryRow").hidden = !inCase;
+  if (inCase && guard(() => core.seefi_case_rows())) {
+    sweeps = text().split("\n").map(line => {
+      const [ms, flag, gapUntil, label, info] = line.split("\t");
+      return { ms: Number(ms), gapUntil: Number(gapUntil), changed: flag === "1", label, info };
+    });
+    $("rowCount").textContent = sweeps.length + " sweeps/gaps through " + core.seefi_case_until_ms() + " ms.";
+    $("sweeps").replaceChildren(...sweeps.map(row => new Option(row.label)));
+  } else {
+    sweeps = navData.intervals.map(iv => ({
+      ms: iv.start_ms,
+      gapUntil: iv.is_gap ? iv.end_ms : 0,
+      changed: true,
+      rowIndex: iv.row_index,
+      label: iv.label,
+      info: ""
+    }));
+    $("rowCount").textContent = navData.overview.sweep_count + " sweeps grouped into " + navData.intervals.length + " intervals.";
+    $("sweeps").replaceChildren(...sweeps.map(row => new Option(row.label)));
   }
-  $("rowInfo").textContent = direction < 0 ? "No earlier changes in this scene." : "No later changes in this scene.";
+  findCurrentInterval();
 }
-function inspectSweep(submit) {
-  const bin = $("bin");
-  if (!bin.disabled && (!bin.reportValidity() || bin.value === "")) { bin.focus(); return; }
-  const index = $("sweeps").selectedIndex;
-  const call = () => core.seefi_case_cell(index, Number(bin.value), Number(submit));
+function selectInterval(index, announce) {
+  if (!navData || !navData.intervals.length) return;
+  const clamped = Math.max(0, Math.min(navData.intervals.length - 1, index));
+  const iv = navData.intervals[clamped];
+  $("intervals").selectedIndex = clamped;
+  if (inCase && iv.row_index < sweeps.length) $("sweeps").selectedIndex = iv.row_index;
+  else if (!inCase && clamped < sweeps.length) $("sweeps").selectedIndex = clamped;
+  $("bin").value = iv.is_gap ? 0 : (iv.peak_bin || 0);
+  $("bin").disabled = !!iv.is_gap;
+  activeTarget = { row: iv.row_index, bin: iv.is_gap ? 0 : (iv.peak_bin || 0), isGap: !!iv.is_gap };
+  syncTryButton();
+  if (announce) $("rowInfo").textContent = iv.label;
+}
+function findCurrentInterval() {
+  if (!navData || !navData.intervals.length) return;
+  const idx = core.seefi_nav_find_interval(at);
+  selectInterval(idx >= 0 ? idx : 0, false);
+}
+function stepInterval(direction, focusCanvas) {
+  if (!navData || !navData.intervals.length) return;
+  const cur = $("intervals").selectedIndex;
+  const next = cur + direction;
+  if (next < 0 || next >= navData.intervals.length) {
+    $("rowInfo").textContent = direction < 0 ? "At first interval in visible window." : "At last interval in visible window.";
+    return;
+  }
+  selectInterval(next, true);
+  if (focusCanvas) jumpInterval(false);
+}
+function compareSelectedInterval() {
+  if (!navData || !navData.intervals.length) return;
+  const idx = $("intervals").selectedIndex;
+  if (guard(() => core.seefi_nav_compare(idx))) $("rowInfo").textContent = text();
+}
+function jumpCell(rowIndex, binVal, submit) {
+  const call = () => core.seefi_nav_jump(rowIndex, binVal, Number(submit));
   if (submit) { move_on(call, false); return; }
   if (guard(call)) {
     setPlaying(false);
     $("rowInfo").textContent = text();
-    $("restoreRow").disabled = false;
-    seek(sweeps[index].gapUntil || sweeps[index].ms);
+    setReturnEnabled(true);
+    const iv = navData && navData.intervals.find(x => x.row_index === rowIndex || (rowIndex >= x.first_row && rowIndex <= x.last_row));
+    if (iv) seek(iv.is_gap ? iv.end_ms : iv.start_ms);
+    else if (sweeps[rowIndex]) seek(sweeps[rowIndex].gapUntil || sweeps[rowIndex].ms);
     canvas.focus();
   }
 }
-$("sweeps").onchange = () => selectSweep($("sweeps").selectedIndex);
-$("priorRow").onclick = () => changeSweep(-1);
-$("nextRow").onclick = () => changeSweep(1);
-$("currentRow").onclick = findSweep;
-$("inspectRow").onclick = () => inspectSweep(false);
-$("tryRow").onclick = () => inspectSweep(true);
-$("restoreRow").onclick = () => {
-  const ms = core.seefi_case_return();
+function jumpInterval(submit) {
+  if (!navData || !navData.intervals.length) return;
+  const iv = navData.intervals[$("intervals").selectedIndex];
+  if (!iv) return;
+  const binVal = iv.is_gap ? 0 : (iv.peak_bin || 0);
+  jumpCell(iv.row_index, binVal, submit);
+}
+function jumpBand() {
+  if (!navData || !navData.bands.length) return;
+  const b = navData.bands[$("bands").selectedIndex];
+  if (!b || !b.has_peak) {
+    $("rowInfo").textContent = b ? b.label : "No sub-band selected.";
+    return;
+  }
+  activeTarget = { row: b.peak_row, bin: b.peak_bin, isGap: false };
+  syncTryButton();
+  jumpCell(b.peak_row, b.peak_bin, false);
+}
+function inspectSweep(submit) {
+  const bin = $("bin");
+  if (!bin.disabled && (!bin.reportValidity() || bin.value === "")) { bin.focus(); return; }
+  const idx = $("sweeps").selectedIndex;
+  const rowIndex = inCase ? idx : (sweeps[idx] ? sweeps[idx].rowIndex : 0);
+  jumpCell(rowIndex, Number(bin.value), submit);
+}
+function returnPriorView() {
+  const ms = core.seefi_nav_return();
   if (ms < 0) return;
   setPlaying(false);
   seek(ms);
-  findSweep();
-  $("restoreRow").disabled = true;
-  $("sweeps").focus();
+  findCurrentInterval();
+  setReturnEnabled(false);
+  $("rowInfo").textContent = "Returned to prior view at " + (ms / 1000).toFixed(1) + " s.";
+  (navDir === "freq" ? $("bands") : $("intervals")).focus();
+}
+$("dirTime").onclick = () => setNavDir("time");
+$("dirFreq").onclick = () => setNavDir("freq");
+$("intervals").onchange = () => selectInterval($("intervals").selectedIndex, true);
+$("intervals").onkeydown = e => {
+  if (e.key === "Enter") { e.preventDefault(); jumpInterval(false); }
+  else if (e.key === "k" || e.key === "K") { e.preventDefault(); compareSelectedInterval(); }
 };
+$("bands").onchange = () => {
+  const b = navData && navData.bands[$("bands").selectedIndex];
+  if (b) $("rowInfo").textContent = b.label;
+};
+$("bands").onkeydown = e => {
+  if (e.key === "Enter") { e.preventDefault(); jumpBand(); }
+};
+$("priorRow").onclick = () => stepInterval(-1, false);
+$("nextRow").onclick = () => stepInterval(1, false);
+$("compareRow").onclick = compareSelectedInterval;
+$("currentRow").onclick = () => { findCurrentInterval(); const iv = navData && navData.intervals[$("intervals").selectedIndex]; if (iv) $("rowInfo").textContent = iv.label; };
+$("inspectInterval").onclick = () => jumpInterval(false);
+$("priorBand").onclick = () => { if (!navData) return; $("bands").selectedIndex = Math.max(0, $("bands").selectedIndex - 1); $("bands").onchange(); };
+$("nextBand").onclick = () => { if (!navData) return; $("bands").selectedIndex = Math.min(navData.bands.length - 1, $("bands").selectedIndex + 1); $("bands").onchange(); };
+$("inspectBand").onclick = jumpBand;
+$("sweeps").onchange = () => {
+  const row = sweeps[$("sweeps").selectedIndex];
+  if (!row) return;
+  $("rowInfo").textContent = row.label + (row.info ? ". " + row.info : "");
+  const gap = row.gapUntil > 0;
+  $("bin").disabled = gap;
+  const rowIndex = inCase ? $("sweeps").selectedIndex : row.rowIndex;
+  activeTarget = { row: rowIndex, bin: gap ? 0 : Number($("bin").value || 0), isGap: gap };
+  syncTryButton();
+};
+$("inspectRow").onclick = () => inspectSweep(false);
+$("tryRow").onclick = () => jumpCell(activeTarget.row, activeTarget.bin, true);
+$("restoreRow").onclick = returnPriorView;
+$("restoreBand").onclick = returnPriorView;
 
 function scene(told, isHome) {
   $("rows").hidden = isHome || mode !== 0;
@@ -643,7 +772,7 @@ function scene(told, isHome) {
   if (isHome) seek(core.seefi_home_case_at_ms());
   else {
     mayTry = !buttons;
-    listSweeps();
+    listNavTimeline();
     target = core.seefi_case_until_ms();
     if (matchMedia("(prefers-reduced-motion: reduce)").matches || target <= at) { seek(target); target = null; }
     else { last = performance.now(); requestAnimationFrame(roll); }
@@ -667,7 +796,7 @@ function move_on(work, isHome) {
 }
 function setMode(m) {
   mode = m;
-  $("rows").hidden = !inCase || m !== 0;
+  $("rows").hidden = !open || m !== 0;
   $("flat").setAttribute("aria-pressed", m === 0);
   $("land").setAttribute("aria-pressed", m === 1);
   $("homemap").setAttribute("aria-pressed", m === 2);
@@ -908,12 +1037,18 @@ addEventListener("keydown", e => {
   if ((inCase || inHomeCase) && e.key === " ") return;
   const inControl = e.target.closest("button, input, summary, pre");
   if (inControl && (e.key === " " || e.key.startsWith("Arrow"))) return;
-  if (inCase && mode === 0 && e.target === canvas && (e.key === "c" || e.key === "C")) {
-    e.preventDefault();
-    $("rows").open = true;
-    findSweep();
-    $("sweeps").focus();
-    return;
+  if (open && mode === 0 && e.target === canvas) {
+    if (e.key === "c" || e.key === "C") {
+      e.preventDefault();
+      $("rows").open = true;
+      findCurrentInterval();
+      (navDir === "freq" ? $("bands") : $("intervals")).focus();
+      return;
+    }
+    if (e.key === "[") { e.preventDefault(); stepInterval(-1, true); return; }
+    if (e.key === "]") { e.preventDefault(); stepInterval(1, true); return; }
+    if (e.key === "k" || e.key === "K") { e.preventDefault(); compareSelectedInterval(); return; }
+    if ((e.key === "b" || e.key === "B") && !$("restoreRow").disabled) { e.preventDefault(); returnPriorView(); return; }
   }
   const step = 500;
   const keys = {
