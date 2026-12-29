@@ -508,6 +508,139 @@ fn cli_verifies_sealed_motion_queue_plan_offline() {
     let stderr = String::from_utf8_lossy(&bad_out.stderr);
     assert!(stderr.contains("brescia_rule_retained=true"), "{stderr}");
 
+    // Full 8-gate offline synthetic rehearsal via --rehearsal (never opens unseen data).
+    let reh = seefi_cmd()
+        .arg("verify-sealed-queue")
+        .arg(&plan_path)
+        .arg("--rehearsal")
+        .output()
+        .unwrap();
+    assert!(
+        reh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reh.stderr)
+    );
+    let reh_out = String::from_utf8_lossy(&reh.stdout);
+    assert!(reh_out.contains("8/8 gates passed"), "{reh_out}");
+    assert!(reh_out.contains("SYNTHETIC REHEARSAL"), "{reh_out}");
+    assert!(reh_out.contains("Delta (motion-empty):"), "{reh_out}");
+    assert!(
+        reh_out.contains("A quiet result (no change detected) never means the room is empty."),
+        "{reh_out}"
+    );
+
+    // End-to-end score-sealed-queue CLI on synthetic cleared plan + batch manifest + negative controls.
+    use seefi_core::sealed_queue::SealedMotionQueuePlan;
+    use seefi_core::sealed_queue_batch::{build_batch_manifest_json, synth_rehearsal_npz};
+    use seefi_core::sha256::sha256_hex;
+
+    let cleared_raw = raw
+        .replace("pending_author_confirmation", "cleared_cc_by_4_0")
+        .replace("blocked_on_data_terms", "ready");
+    let cleared_plan_path = tmp.join("cleared-plan.json");
+    fs::write(&cleared_plan_path, &cleared_raw).unwrap();
+    let cleared_plan = SealedMotionQueuePlan::parse_json(&cleared_raw).unwrap();
+
+    let data_dir = tmp.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let empty_bytes = synth_rehearsal_npz(600, 16, false, 50_000, 0x7101);
+    let motion_bytes = synth_rehearsal_npz(600, 16, true, 50_000, 0x7102);
+    let design_bytes = synth_rehearsal_npz(600, 16, true, 50_000, 0x7103);
+    fs::write(data_dir.join("empty.npz"), &empty_bytes).unwrap();
+    fs::write(data_dir.join("motion.npz"), &motion_bytes).unwrap();
+    fs::write(data_dir.join("leaked.npz"), &design_bytes).unwrap();
+
+    let h_empty = sha256_hex(&empty_bytes);
+    let h_motion = sha256_hex(&motion_bytes);
+    let h_design = sha256_hex(&design_bytes);
+
+    let batch_path = tmp.join("batch.json");
+    fs::write(
+        &batch_path,
+        build_batch_manifest_json(
+            &cleared_plan.plan_sha256,
+            "espectre-corpus",
+            &[&h_design],
+            &[
+                ("empty.npz", &h_empty, "empty"),
+                ("motion.npz", &h_motion, "motion"),
+            ],
+        ),
+    )
+    .unwrap();
+    let receipt_path = tmp.join("receipt.json");
+    let score_ok = seefi_cmd()
+        .arg("score-sealed-queue")
+        .arg(&cleared_plan_path)
+        .args(["--manifest"])
+        .arg(&batch_path)
+        .args(["--data-dir"])
+        .arg(&data_dir)
+        .args(["--out"])
+        .arg(&receipt_path)
+        .args(["--json", "--rehearsal"])
+        .output()
+        .unwrap();
+    assert!(
+        score_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&score_ok.stderr)
+    );
+    let score_json = String::from_utf8_lossy(&score_ok.stdout);
+    assert!(score_json.contains("\"verdict\":\"PASS\""), "{score_json}");
+    assert!(
+        score_json.contains("\"separated_above_zero\":true"),
+        "{score_json}"
+    );
+    assert!(receipt_path.exists());
+
+    // Refuses overwriting existing receipt file.
+    let overwrite = seefi_cmd()
+        .arg("score-sealed-queue")
+        .arg(&cleared_plan_path)
+        .args(["--manifest"])
+        .arg(&batch_path)
+        .args(["--data-dir"])
+        .arg(&data_dir)
+        .args(["--out"])
+        .arg(&receipt_path)
+        .arg("--rehearsal")
+        .output()
+        .unwrap();
+    assert!(!overwrite.status.success());
+
+    // Negative control: leaked design-recording SHA-256 fails closed via CLI.
+    let leak_batch = tmp.join("leak-batch.json");
+    fs::write(
+        &leak_batch,
+        build_batch_manifest_json(
+            &cleared_plan.plan_sha256,
+            "espectre-corpus",
+            &[&h_design],
+            &[
+                ("empty.npz", &h_empty, "empty"),
+                ("leaked.npz", &h_design, "motion"),
+            ],
+        ),
+    )
+    .unwrap();
+    let leak_out = seefi_cmd()
+        .arg("score-sealed-queue")
+        .arg(&cleared_plan_path)
+        .args(["--manifest"])
+        .arg(&leak_batch)
+        .args(["--data-dir"])
+        .arg(&data_dir)
+        .arg("--rehearsal")
+        .output()
+        .unwrap();
+    assert!(!leak_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&leak_out.stderr).contains("design-data leakage"),
+        "{}",
+        String::from_utf8_lossy(&leak_out.stderr)
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }
 

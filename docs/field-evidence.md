@@ -415,7 +415,7 @@ range stops the import. These checks use synthetic arrays only.
 
 ### Queued sealed tests (`#23`)
 
-No unseen file listed below has been opened or scored. The Brescia rule stays in force. The frozen pre-opening queue manifest is committed in [sealed-motion-queue.json](sealed-motion-queue.json) and checked offline with `seefi verify-sealed-queue docs/sealed-motion-queue.json`.
+No unseen file listed below has been opened or scored. The Brescia rule stays in force. The frozen pre-opening queue manifest is committed in [sealed-motion-queue.json](sealed-motion-queue.json) and checked offline with `seefi verify-sealed-queue docs/sealed-motion-queue.json` (add `--rehearsal` to exercise the 8-gate synthetic batch rehearsal and split-leakage negative controls). Once a dataset's blocking gate clears, score a SHA-256-pinned `seefi.sealed-batch-manifest.v1` batch offline with `seefi score-sealed-queue <PLAN_JSON> --manifest <BATCH_JSON> --data-dir <DIR> [--json] [--out <RECEIPT>]`, which verifies every archive SHA-256 and design-recording denylist before decoding, computes 95% Wilson / exact one-sided Clopper-Pearson intervals in non-overlapping 4-second units plus conservative paired motion-minus-empty intervals, and reports `INSUFFICIENT_EVIDENCE` whenever available coverage or class counts are too small.
 
 | Dataset | Source / Size | Reader status | Blocking gate |
 |---|---|---|---|
