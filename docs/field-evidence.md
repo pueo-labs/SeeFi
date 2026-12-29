@@ -406,7 +406,7 @@ range stops the import. These checks use synthetic arrays only.
 
 ### Queued sealed tests (`#23`)
 
-No unseen file listed below has been opened or scored. The Brescia rule stays in force.
+No unseen file listed below has been opened or scored. The Brescia rule stays in force. The frozen pre-opening queue manifest is committed in [sealed-motion-queue.json](sealed-motion-queue.json) and checked offline with `seefi verify-sealed-queue docs/sealed-motion-queue.json`.
 
 | Dataset | Source / Size | Reader status | Blocking gate |
 |---|---|---|---|

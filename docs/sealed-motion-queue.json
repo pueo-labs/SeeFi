@@ -1,0 +1,111 @@
+{
+  "schema": "seefi.sealed-motion-queue.v1",
+  "issue": 23,
+  "status": "frozen_pre_opening_no_go",
+  "unseen_files_opened": false,
+  "scoring_rule": {
+    "detector_id": "b7-motion-share",
+    "trigger_threshold": 0.35,
+    "hold_threshold": 0.20,
+    "step_ms": 50,
+    "window_steps": 80,
+    "min_filled_steps": 48,
+    "min_motion_alarm_share": 0.80,
+    "max_empty_alarm_share": 0.10,
+    "still_presence_policy": "report_separately_neither_hit_nor_false_alarm",
+    "unavailable_window_policy": "report_separately_never_dropped",
+    "whole_file_motion_policy": "any_alarm_while_walking_only",
+    "brescia_rule_retained": true
+  },
+  "datasets": [
+    {
+      "order": 1,
+      "id": "espectre-corpus",
+      "name": "ESPectre CSI corpus",
+      "source_kind": "git_commit",
+      "source_ref": "https://github.com/francescopace/espectre",
+      "pinned_revision": "9da5532bdbd8885b368ab5c7f4316e9329417207",
+      "reported_bytes": 189792256,
+      "reported_files": 120,
+      "checksum_kind": "git_commit_sha1",
+      "reader_status": "reader_exists",
+      "reader_module": "npz_csi.rs",
+      "license_status": "pending_author_confirmation",
+      "gate": "blocked_on_data_terms",
+      "exploratory_only_detectors": [
+        "b1-espectre-mvs"
+      ],
+      "label_mapping": {
+        "empty": "empty",
+        "static_presence": "still_separate",
+        "motion": "motion"
+      },
+      "scope_note": "120 .npz files (5.62 h: 1.87 h empty, 2.50 h still, 1.25 h motion), 1 contributor, 4 rooms, 5 chips, ~99 pps median. LICENSING.md covers source code only; data terms require author confirmation before opening."
+    },
+    {
+      "order": 2,
+      "id": "ghostline-zenodo-23337813",
+      "name": "Ghostline ESP32-S3 CSI deposit",
+      "source_kind": "zenodo_record",
+      "source_ref": "https://zenodo.org/records/23337813",
+      "pinned_revision": "10.5281/zenodo.23337813",
+      "reported_bytes": 258334101,
+      "reported_files": 14,
+      "checksum_kind": "sha256_sums_file",
+      "reader_status": "format_unknown",
+      "reader_module": "none",
+      "license_status": "cleared_cc_by_4_0",
+      "gate": "blocked_on_payload_layout",
+      "exploratory_only_detectors": [],
+      "label_mapping": {
+        "cue_empty": "empty",
+        "cue_still": "still_separate",
+        "cue_walking": "motion"
+      },
+      "scope_note": "CC BY 4.0, 14 files, SHA256SUMS included, 678 s scored session with one walker and spoken cue log. raw.bin payload layout (<u64 time_us, u16 length, payload>) is undocumented and carries board MAC addresses; blocked until authors document payload layout."
+    },
+    {
+      "order": 3,
+      "id": "intel-wifi-csi-zenodo-20122379",
+      "name": "Intel Wi-Fi CSI dataset",
+      "source_kind": "zenodo_record",
+      "source_ref": "https://zenodo.org/records/20122379",
+      "pinned_revision": "10.5281/zenodo.20122379",
+      "reported_bytes": 165121367,
+      "reported_files": 10,
+      "checksum_kind": "zenodo_md5",
+      "reader_status": "format_unknown",
+      "reader_module": "none",
+      "license_status": "cleared_cc_by_4_0",
+      "gate": "blocked_on_csv_schema_and_rate",
+      "exploratory_only_detectors": [],
+      "label_mapping": {
+        "Empty": "empty",
+        "OneSitting": "still_separate",
+        "OneSittingOneWalking": "motion_whole_file_any_alarm"
+      },
+      "scope_note": "CC BY 4.0, 10 CSV files at 20 and 160 MHz, file-level labels only. Empty files yield a clean false-alarm share; OneSitting is reported separately; OneSittingOneWalking is scored only as any-alarm-while-walking. Column layout and sampling rate are undocumented; unavailable windows will be reported rather than dropped."
+    },
+    {
+      "order": 4,
+      "id": "brescia-monash-wifi6-zenodo-21335109",
+      "name": "Brescia / Monash Wi-Fi 6 CSI dataset",
+      "source_kind": "zenodo_record",
+      "source_ref": "https://zenodo.org/records/21335109",
+      "pinned_revision": "10.5281/zenodo.21335109",
+      "reported_bytes": 51768242865,
+      "reported_files": 1,
+      "checksum_kind": "zenodo_md5",
+      "reader_status": "reader_needed_mat73_or_pcap",
+      "reader_module": "none",
+      "license_status": "cleared_zenodo_published",
+      "gate": "blocked_on_reader_and_transfer",
+      "exploratory_only_detectors": [],
+      "label_mapping": {
+        "present_false": "empty",
+        "moving_true": "motion"
+      },
+      "scope_note": "51.77 GB single archive (~41-52 h at 0.28-0.35 MB/s). First large member uses MATLAB 7.3 (HDF5) which mat_file.rs (MAT 5 only) cannot open. Brescia rule stays in force: 5 ms and 10 ms folders scored unchanged with b7-motion-share."
+    }
+  ]
+}

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bench_cmds;
+mod queue_cmd;
 mod release_cmd;
 mod repo_check;
 
@@ -88,6 +89,9 @@ fn print_help() {
     );
     println!(
         "                                          Verify offline release manifest digests, policy, and PQ envelope"
+    );
+    println!(
+        "  verify-sealed-queue [PLAN_JSON]         Verify pre-registered unseen motion queue manifest (#23)"
     );
     println!("  generate-fixture <canonical|faults> --out-dir <DIR>");
     println!(
@@ -2341,6 +2345,9 @@ fn main() -> ExitCode {
             "error",
             release_cmd::cmd_verify_release_manifest(&args[1..]),
         ),
+        Some("verify-sealed-queue") => {
+            exit_with("error", queue_cmd::cmd_verify_sealed_queue(&args[1..]))
+        }
         Some("__mock-rti-mesh") => cmd_mock_rti_mesh(),
         Some("__mock-esp-csi") => cmd_mock_esp_csi(),
         Some("__mock-hackrf") => cmd_mock_hackrf(args.get(1).map_or("", String::as_str)),
