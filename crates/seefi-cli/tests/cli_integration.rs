@@ -510,3 +510,49 @@ fn cli_verifies_sealed_motion_queue_plan_offline() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_runs_readability_study_parity_and_scores_offline_json() {
+    let parity = seefi_cmd().arg("readability-study").output().unwrap();
+    assert!(
+        parity.status.success(),
+        "{}",
+        String::from_utf8_lossy(&parity.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&parity.stdout);
+    assert!(
+        stdout.contains("PASS: canonical modality parity verified"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("human_trial_completed=false"), "{stdout}");
+    assert!(stdout.contains("mono_800x600"), "{stdout}");
+
+    let tmp = env::temp_dir().join(format!("seefi-readability-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let json_path = tmp.join("study.json");
+    fs::write(
+        &json_path,
+        r#"{"schema":"seefi.readability-study.v1","fixture_id":"seefi_canonical_v1","participants":[]}"#,
+    )
+    .unwrap();
+
+    let scored = seefi_cmd()
+        .args(["readability-study", "--score"])
+        .arg(&json_path)
+        .output()
+        .unwrap();
+    assert!(
+        scored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scored.stderr)
+    );
+    let score_out = String::from_utf8_lossy(&scored.stdout);
+    assert!(score_out.contains("decision=not_yet_run"), "{score_out}");
+    assert!(
+        score_out.contains("proves_live_sensor=false"),
+        "{score_out}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

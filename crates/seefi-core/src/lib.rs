@@ -47,6 +47,7 @@ pub mod people;
 pub mod provenance;
 pub mod radar;
 pub mod ranging;
+pub mod readability_study;
 pub mod release_manifest;
 pub mod render;
 pub mod render3d;
