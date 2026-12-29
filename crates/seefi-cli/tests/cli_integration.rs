@@ -689,3 +689,82 @@ fn cli_render_opt_in_flash_margin_reports_duration_honestly_and_rejects_bad_thre
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_ask_changes_and_verify_change_query_localize_movie_night_and_replay_fixtures() {
+    // 1. Full built-in #45 verification suite + planted negative controls.
+    let ver = seefi_cmd().arg("verify-change-query").output().unwrap();
+    assert!(
+        ver.status.success(),
+        "verify-change-query failed: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let ver_out = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver_out.contains("8/8 gates passed (PASS)"), "{ver_out}");
+
+    // 2. Scene-capped Case 001 query must never leak future scenes or device names.
+    let capped = seefi_cmd()
+        .args(["ask-changes", "--case-001", "--until-ms", "84000"])
+        .output()
+        .unwrap();
+    assert!(
+        capped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&capped.stderr)
+    );
+    let capped_out = String::from_utf8_lossy(&capped.stdout);
+    assert!(capped_out.contains("SYNTHETIC"));
+    assert!(capped_out.contains("dBFS (uncal)"));
+    assert!(capped_out.contains("0.0 to 84.0 s"));
+    assert!(!capped_out.to_ascii_lowercase().contains("microwave"));
+    assert!(!capped_out.to_ascii_lowercase().contains("router"));
+
+    // 3. Full Case 001 JSON output exposes localized changes and the explicit 130..144 s gap.
+    let full_json = seefi_cmd()
+        .args(["ask-changes", "--case-001", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        full_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full_json.stderr)
+    );
+    let json_text = String::from_utf8_lossy(&full_json.stdout);
+    assert!(json_text.contains("\"status\":\"changes_detected\""));
+    assert!(json_text.contains("\"at_ms\":92000"));
+    assert!(json_text.contains("\"kind\":\"explicit_gap\",\"start_ms\":130000,\"end_ms\":144000"));
+
+    // 4. Replay file input via --replay <META_JSON> on generated canonical fixture.
+    let tmp = env::temp_dir().join(format!("seefi-change-query-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let gen_out = seefi_cmd()
+        .args(["generate-fixture", "canonical", "--out-dir"])
+        .arg(&tmp)
+        .output()
+        .unwrap();
+    assert!(gen_out.status.success());
+    let meta = tmp.join("seefi_canonical_v1.seefi-meta.json");
+    let replay_out = seefi_cmd()
+        .args(["ask-changes", "--replay"])
+        .arg(&meta)
+        .output()
+        .unwrap();
+    assert!(
+        replay_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    let replay_text = String::from_utf8_lossy(&replay_out.stdout);
+    assert!(replay_text.contains("SYNTHETIC"));
+    assert!(replay_text.contains("Explicit gap"));
+
+    // 5. Negative control: invalid --delta-db fails closed.
+    let bad_delta = seefi_cmd()
+        .args(["ask-changes", "--case-001", "--delta-db", "-5"])
+        .output()
+        .unwrap();
+    assert!(!bad_delta.status.success());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

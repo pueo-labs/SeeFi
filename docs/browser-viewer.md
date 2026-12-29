@@ -72,6 +72,19 @@ The linked **Explore waterfall changes (keyboard timeline)** panel derives a bou
 
 These automated tests verify keyboard mechanics, exact time ranges, and zero gap-as-silence errors only. Independent daily screen-reader user trials remain open in [#45](https://github.com/pueo-labs/SeeFi/issues/45) before claiming accessibility.
 
+#### CLI time-frequency change localization (`seefi ask-changes` and `seefi verify-change-query`)
+
+To ask a waterfall directly where it changes across both time and frequency from the CLI (without changing default rendering):
+
+```sh
+seefi ask-changes --case-001 --until-ms 84000
+seefi ask-changes --case-001 --json
+seefi ask-changes --replay <path>.seefi-meta.json
+seefi verify-change-query
+```
+
+`seefi_core::change_query` clusters sweep-to-sweep bin steps (`band_onset`, `band_offset`, `band_surge`, `band_drop`) independently along frequency so narrow single-band bursts (<1% of total bins) and simultaneous or staggered multi-band changes are localized accurately. Explicit acquisition gaps reset sweep-to-sweep differencing so no transition is fabricated across unmeasured time; quiet or steady baselines report `no_change_detected` (zero false calls), while quiet replays containing gaps report `coverage_gaps_only` with an explicit uncertainty note. `seefi verify-change-query` runs all 8 deterministic checks and planted negative controls offline.
+
 ## Your recordings stay with you
 
 The page is a single file with the program inside it, and it works offline. It carries a browser rule (a content security policy) that blocks every network request, and has no code that sends a recording anywhere.
