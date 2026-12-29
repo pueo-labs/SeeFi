@@ -331,6 +331,14 @@ Empty rooms stayed as empty as before: 0 of 225 Utah readings and 1 of 100 UWB r
 
 The ring for one person at Antwerp now holds 73%, still far from 90%. The next test needs a dataset with an empty-room recording and one to three people that has not been seen.
 
+**Ring error model update (`#8`, not yet tested on unseen data).** Inspecting why the ring missed one person in a sparse 15-node room while holding two and three people in a dense 32-node office pointed to four structural causes in `people.rs`:
+1. **Quiet-link residual dilution:** dividing the room-wide residual `fit.cost` by all links diluted local path-loss mismatch when one person crossed only a small subset of links. `people.rs` now computes each person's active-link weighted local residual variance (with a bounded Kish effective-link leverage factor) and takes the maximum with the global residual variance.
+2. **Single-width conditioning:** evaluating the posterior only at the single winning Fresnel width ignored position shifts across other plausible widths (`WIDTHS_M`), especially at longer wavelengths. `people.rs` now combines weighted cross-width position spread in quadrature.
+3. **Close-proximity coupling:** holding other people fixed ignored joint position covariance when people share links. `people.rs` now scales each person's posterior temperature by its Gram-matrix variance inflation factor `(G^-1)_ii * G_ii` (clamped to `[1, 4]`).
+4. **Empirical 90% posterior radius:** `people.rs` now takes the weighted 90th-percentile posterior radius directly rather than assuming an isotropic Gaussian `1.5 * RMS`, and exposes `RingErrorBudget` diagnostics (`find_with_diagnostics`) plus pre-registered sealed-test gate checks (`PeopleReport::evaluate_ring_gates`).
+
+These changes are verified on synthetic sparse sub-GHz, close-pair, and empty-room stress suites only. **The rings remain labelled uncalibrated** until an unseen multi-person dataset with an empty-room recording passes all gates separately for one, two and three people.
+
 **In the app.** Live radio tomography (`seefi live-rti`, `seefi-ui --live-rti`) now places its markers with this method. People who cost a link less than about 3 dB can go unseen in a small mesh. In the recordings with few links, people typically cost 5 dB or more.
 
 ## Reproduce

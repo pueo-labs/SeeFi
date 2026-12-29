@@ -22,6 +22,14 @@ const MIN_LINK_M: f64 = 0.25;
 const RESAMPLES: usize = 2_000;
 /// Parts that a recording of moving people is split into for confidence intervals.
 const PARTS: usize = 20;
+/// Pre-registered minimum point coverage per person count (`docs/field-evidence.md`, section 7).
+pub const RING_GOAL_POINT_COVERAGE: f64 = 0.85;
+/// Pre-registered minimum 95% group-resampled CI upper bound per person count.
+pub const RING_GOAL_CI_UPPER_COVERAGE: f64 = 0.90;
+/// Pre-registered maximum median ring radius per person count, in meters.
+pub const RING_GOAL_MAX_MEDIAN_M: f64 = 1.0;
+/// Pre-registered maximum empty-room false-person rate (`<= 1 in 100`).
+pub const RING_GOAL_MAX_EMPTY_RATE: f64 = 0.01;
 
 type Point = (f64, f64);
 
@@ -739,7 +747,174 @@ fn coverage(outcomes: &[&Outcome]) -> Option<(f64, f64, f64)> {
     ))
 }
 
+/// Gate evaluation for one person count (`1`, `2`, or `3` people) under the section 7 rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingCountGate {
+    /// True person count evaluated in this stratum.
+    pub people: usize,
+    /// Number of scored readings in this stratum.
+    pub readings: usize,
+    /// Point estimate of paired true positions lying inside their reported ring.
+    pub coverage: Option<f64>,
+    /// Lower 95% group-resampled confidence interval bound on coverage.
+    pub ci_95_low: Option<f64>,
+    /// Upper 95% group-resampled confidence interval bound on coverage.
+    pub ci_95_high: Option<f64>,
+    /// Median reported ring radius in meters.
+    pub median_ring_m: Option<f64>,
+    /// Whether this person count met every pre-registered coverage and ring-size goal.
+    pub passed: bool,
+    /// Human-readable reason when `passed` is `false`.
+    pub failure_reason: Option<String>,
+}
+
+/// Complete pre-registered sealed-test verdict for RTI uncertainty ring calibration (#8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingCalibrationVerdict {
+    /// Separate gate outcomes for 1, 2, and 3 people.
+    pub per_count: Vec<RingCountGate>,
+    /// Number of empty-room readings evaluated (must be `> 0` to pass).
+    pub empty_readings: usize,
+    /// Empty-room readings where the people finder falsely reported at least one person.
+    pub empty_false_people: usize,
+    /// Whether the empty-room gate (`empty_readings > 0` and rate `<= 1%`) passed.
+    pub empty_gate_passed: bool,
+    /// Whether every person-count gate (1, 2, 3) and the empty-room gate passed.
+    pub all_gates_passed: bool,
+    /// Always `true` unless `all_gates_passed` holds on an unseen real-room field dataset.
+    pub rings_remain_uncalibrated: bool,
+    /// One-line summary explaining the calibration decision.
+    pub summary: String,
+}
+
 impl PeopleReport {
+    /// Evaluate the pre-registered Issue #8 ring calibration gates on method 0 (`People finder,
+    /// count not given`).
+    ///
+    /// Pass `unseen_field_dataset = false` for synthetic or already-seen design datasets; rings
+    /// always remain labelled uncalibrated unless every gate passes on an unseen real-room dataset
+    /// that includes an empty-room recording.
+    #[must_use]
+    pub fn evaluate_ring_gates(&self, unseen_field_dataset: bool) -> RingCalibrationVerdict {
+        let outcomes = &self.outcomes[0];
+        let mut per_count = Vec::with_capacity(3);
+        let mut reasons: Vec<String> = Vec::new();
+
+        for people in 1..=3 {
+            let of: Vec<&Outcome> = outcomes.iter().filter(|o| o.people == people).collect();
+            let readings = of.len();
+            if readings == 0 {
+                let reason = format!("no {people}-person readings present");
+                reasons.push(reason.clone());
+                per_count.push(RingCountGate {
+                    people,
+                    readings: 0,
+                    coverage: None,
+                    ci_95_low: None,
+                    ci_95_high: None,
+                    median_ring_m: None,
+                    passed: false,
+                    failure_reason: Some(reason),
+                });
+                continue;
+            }
+            let pairs: Vec<(f64, f64)> = of.iter().flat_map(|o| o.pairs.iter().copied()).collect();
+            let mut ring_vals: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+            ring_vals.sort_by(f64::total_cmp);
+            let median_ring_m = ring_vals.get(ring_vals.len() / 2).copied();
+            let cov = coverage(&of);
+
+            let (passed, failure_reason) = match (cov, median_ring_m) {
+                (Some((c, _lo, hi)), Some(med)) => {
+                    if c < RING_GOAL_POINT_COVERAGE {
+                        (
+                            false,
+                            Some(format!(
+                                "{people}-person coverage {:.1}% < {:.0}%",
+                                c * 100.0,
+                                RING_GOAL_POINT_COVERAGE * 100.0
+                            )),
+                        )
+                    } else if hi < RING_GOAL_CI_UPPER_COVERAGE {
+                        (
+                            false,
+                            Some(format!(
+                                "{people}-person 95% CI upper {:.1}% < {:.0}%",
+                                hi * 100.0,
+                                RING_GOAL_CI_UPPER_COVERAGE * 100.0
+                            )),
+                        )
+                    } else if med > RING_GOAL_MAX_MEDIAN_M {
+                        (
+                            false,
+                            Some(format!(
+                                "{people}-person median ring {:.2} m > {:.1} m",
+                                med, RING_GOAL_MAX_MEDIAN_M
+                            )),
+                        )
+                    } else {
+                        (true, None)
+                    }
+                }
+                _ => (
+                    false,
+                    Some(format!(
+                        "{people}-person readings produced no paired detections"
+                    )),
+                ),
+            };
+            if let Some(ref r) = failure_reason {
+                reasons.push(r.clone());
+            }
+            per_count.push(RingCountGate {
+                people,
+                readings,
+                coverage: cov.map(|v| v.0),
+                ci_95_low: cov.map(|v| v.1),
+                ci_95_high: cov.map(|v| v.2),
+                median_ring_m,
+                passed,
+                failure_reason,
+            });
+        }
+
+        let (empty_readings, [empty_false_people, _]) = self.empty;
+        let empty_gate_passed = if empty_readings == 0 {
+            reasons.push("missing required empty-room recording".to_owned());
+            false
+        } else if (empty_false_people as f64 / empty_readings as f64) > RING_GOAL_MAX_EMPTY_RATE {
+            reasons.push(format!(
+                "empty-room false people {empty_false_people}/{empty_readings} exceeds 1%"
+            ));
+            false
+        } else {
+            true
+        };
+
+        let all_gates_passed = empty_gate_passed && per_count.iter().all(|g| g.passed);
+        let rings_remain_uncalibrated = !(all_gates_passed && unseen_field_dataset);
+        let summary = if !all_gates_passed {
+            format!(
+                "RINGS REMAIN UNCALIBRATED (failed gates: {})",
+                reasons.join("; ")
+            )
+        } else if !unseen_field_dataset {
+            "REHEARSAL PASS ONLY (synthetic/seen data): rings remain uncalibrated until verified on an unseen field dataset".to_owned()
+        } else {
+            "PASS: 1, 2, and 3-person ring coverage, median radius <= 1.0 m, and empty-room false rate <= 1% met".to_owned()
+        };
+
+        RingCalibrationVerdict {
+            per_count,
+            empty_readings,
+            empty_false_people,
+            empty_gate_passed,
+            all_gates_passed,
+            rings_remain_uncalibrated,
+            summary,
+        }
+    }
+
     /// Format as text.
     #[must_use]
     pub fn format_text(&self) -> String {
@@ -802,6 +977,8 @@ impl PeopleReport {
         } else {
             s.push_str("\nThis dataset has no recording of the empty room.\n");
         }
+        let verdict = self.evaluate_ring_gates(false);
+        let _ = writeln!(s, "Ring calibration check: {}", verdict.summary);
         s
     }
 }
@@ -941,5 +1118,72 @@ mod tests {
         assert!((share - 0.9).abs() < 1e-9);
         assert!(low <= 0.71 && high >= 0.99, "{low} {high}");
         assert_eq!(coverage(&[]), None);
+    }
+
+    #[test]
+    fn ring_calibration_verdict_requires_empty_room_and_all_counts_1_to_3() {
+        let make = |people: usize, group: usize, error: f64, ring: f64| Outcome {
+            people,
+            group,
+            pairs: vec![(error, ring); people],
+            found: people,
+        };
+        let mut good_outcomes = Vec::new();
+        for people in 1..=3 {
+            for g in 0..10 {
+                let err = if g == 0 { 0.85 } else { 0.25 };
+                good_outcomes.push(make(people, g, err, 0.70));
+            }
+        }
+
+        // 1. Missing empty-room recording must fail and keep rings uncalibrated.
+        let no_empty = PeopleReport {
+            outcomes: [good_outcomes.clone(), Vec::new(), Vec::new()],
+            empty: (0, [0, 0]),
+        };
+        let v_no_empty = no_empty.evaluate_ring_gates(true);
+        assert!(!v_no_empty.empty_gate_passed);
+        assert!(!v_no_empty.all_gates_passed);
+        assert!(v_no_empty.rings_remain_uncalibrated);
+
+        // 2. All gates pass on synthetic rehearsal, yet rings STILL stay uncalibrated.
+        let full = PeopleReport {
+            outcomes: [good_outcomes.clone(), Vec::new(), Vec::new()],
+            empty: (150, [0, 0]),
+        };
+        let v_synth = full.evaluate_ring_gates(false);
+        assert!(v_synth.all_gates_passed, "{}", v_synth.summary);
+        assert!(v_synth.rings_remain_uncalibrated);
+
+        // 3. Only an unseen field dataset passing all gates clears calibration.
+        let v_unseen = full.evaluate_ring_gates(true);
+        assert!(v_unseen.all_gates_passed);
+        assert!(!v_unseen.rings_remain_uncalibrated);
+
+        // 4. Oversized ring (> 1.0 m median) or low 1-person coverage fails closed.
+        let oversized = PeopleReport {
+            outcomes: [
+                good_outcomes
+                    .iter()
+                    .map(|o| Outcome {
+                        pairs: o
+                            .pairs
+                            .iter()
+                            .map(|&(e, r)| (e, if o.people == 1 { 1.15 } else { r }))
+                            .collect(),
+                        ..o.clone()
+                    })
+                    .collect(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            empty: (150, [0, 0]),
+        };
+        let v_big = oversized.evaluate_ring_gates(true);
+        assert!(!v_big.all_gates_passed);
+        assert!(v_big.rings_remain_uncalibrated);
+        assert!(!v_big.per_count[0].passed);
+        assert!(v_big.per_count[1].passed);
+        assert!(v_big.per_count[2].passed);
     }
 }
