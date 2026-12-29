@@ -8,7 +8,7 @@ This document inventories SeeFi's current distribution layer and specifies the o
 - **Zero-dependency core preserved:** `seefi-core`, `seefi-cli`, and `seefi-web` remain strictly zero external crates (`#![forbid(unsafe_code)]`). No cryptography or network dependency was added to local radio sensing, visualization, or analysis.
 - **Not a certification claim:** SeeFi is an education, science, and hobby radio project. It is not represented as a National Security System or as FIPS 140-3 certified.
 
-## Current release inventory (`v0.15.2` baseline)
+## Current release inventory (`v0.16.0` baseline)
 
 | Artifact | Target | Format | Current integrity & provenance |
 | --- | --- | --- | --- |
@@ -59,7 +59,7 @@ seefi verify-release-manifest <MANIFEST_JSON> \
   --archive <FILE> \
   --trust-roots <ROOTS_JSON> \
   [--target linux-x86_64|linux-aarch64|macos-aarch64|windows-x86_64|browser-viewer] \
-  [--min-version 0.15.2] \
+  [--min-version 0.16.0] \
   [--legacy]
 ```
 
