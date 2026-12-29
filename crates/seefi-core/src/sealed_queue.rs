@@ -18,6 +18,7 @@ use crate::json::Json;
 use crate::motion::{DETECTOR_ID, HOLD, TRIGGER, detect_motion};
 use crate::npz_csi::{looks_like_npz, parse_npz_csi_bytes};
 use crate::provenance::SourceKind;
+use crate::sealed_queue_batch::{is_seen_design_dataset, is_valid_sha256_hex};
 use crate::sha256::sha256_hex;
 
 /// Versioned schema identifier for committed sealed motion evaluation queues.
@@ -297,6 +298,12 @@ impl SealedMotionQueuePlan {
                     ds.id
                 )));
             }
+            if is_seen_design_dataset(&ds.id) {
+                return Err(CoreError::Format(format!(
+                    "design-data leakage rejected: dataset '{}' was already seen during b7 design",
+                    ds.id
+                )));
+            }
             if ds.gate == QueueGate::Ready
                 && (ds.reader_status != ReaderStatus::ReaderExists
                     || !ds.license_status.is_cleared())
@@ -379,6 +386,8 @@ pub enum SealedVerdict {
     Fail,
     /// Missing available motion or empty windows (cannot claim pass or fail).
     Incomplete,
+    /// Available windows or coverage fell below minimum evidence requirements.
+    InsufficientEvidence,
 }
 
 impl SealedVerdict {
@@ -389,6 +398,7 @@ impl SealedVerdict {
             Self::Pass => "PASS",
             Self::Fail => "FAIL",
             Self::Incomplete => "INCOMPLETE",
+            Self::InsufficientEvidence => "INSUFFICIENT_EVIDENCE",
         }
     }
 }
@@ -466,6 +476,12 @@ pub fn score_sealed_npz_files(
 
     // Step 1: verify EVERY file checksum BEFORE invoking any parser.
     for file in files {
+        if !is_valid_sha256_hex(file.expected_sha256) {
+            return Err(CoreError::Format(format!(
+                "invalid expected_sha256 format on '{}'",
+                file.name
+            )));
+        }
         let actual = sha256_hex(file.bytes);
         if actual != file.expected_sha256 {
             return Err(CoreError::Format(format!(

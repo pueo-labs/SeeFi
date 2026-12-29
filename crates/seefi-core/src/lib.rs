@@ -68,6 +68,7 @@ pub mod scene_radar;
 pub mod scene_rti;
 pub mod scene_terrain;
 pub mod sealed_queue;
+pub mod sealed_queue_batch;
 pub mod sha256;
 pub mod sha512;
 pub mod sigmf;

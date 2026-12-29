@@ -93,8 +93,15 @@ fn print_help() {
     println!(
         "                                          Verify offline release manifest digests, policy, and PQ envelope"
     );
+    println!("  verify-sealed-queue [PLAN_JSON] [--rehearsal]");
     println!(
-        "  verify-sealed-queue [PLAN_JSON]         Verify pre-registered unseen motion queue manifest (#23)"
+        "                                          Verify unseen motion queue plan and optional 8-gate rehearsal (#23)"
+    );
+    println!(
+        "  score-sealed-queue <PLAN_JSON> --manifest <BATCH_JSON> --data-dir <DIR> [--json] [--out <RECEIPT>]"
+    );
+    println!(
+        "                                          Score checksum-pinned unseen .npz batch with split-leakage guard (#23)"
     );
     println!(
         "  verify-nexmon-pcap [PLAN_JSON]          Verify Nexmon .pcap reader & Brescia Section 5 rehearsal (#7)"
@@ -2397,6 +2404,9 @@ fn main() -> ExitCode {
         ),
         Some("verify-sealed-queue") => {
             exit_with("error", queue_cmd::cmd_verify_sealed_queue(&args[1..]))
+        }
+        Some("score-sealed-queue") => {
+            exit_with("error", queue_cmd::cmd_score_sealed_queue(&args[1..]))
         }
         Some("verify-nexmon-pcap") => {
             exit_with("error", queue_cmd::cmd_verify_nexmon_pcap(&args[1..]))
