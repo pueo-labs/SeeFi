@@ -512,6 +512,31 @@ fn cli_verifies_sealed_motion_queue_plan_offline() {
 }
 
 #[test]
+fn cli_verify_nexmon_pcap_runs_synthetic_rehearsal_and_negative_controls() {
+    let plan_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/sealed-motion-queue.json");
+    let out = seefi_cmd()
+        .arg("verify-nexmon-pcap")
+        .arg(&plan_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SYNTHETIC REHEARSAL"), "{stdout}");
+    assert!(stdout.contains("b7-motion-share"), "{stdout}");
+    assert!(stdout.contains("b1-espectre-mvs"), "{stdout}");
+    assert!(stdout.contains("b4-cusum-glrt"), "{stdout}");
+    assert!(
+        stdout.contains("A quiet result (no change detected) never means the room is empty."),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn cli_runs_readability_study_parity_and_scores_offline_json() {
     let parity = seefi_cmd().arg("readability-study").output().unwrap();
     assert!(

@@ -95,6 +95,9 @@ fn print_help() {
         "  verify-sealed-queue [PLAN_JSON]         Verify pre-registered unseen motion queue manifest (#23)"
     );
     println!(
+        "  verify-nexmon-pcap [PLAN_JSON]          Verify Nexmon .pcap reader & Brescia Section 5 rehearsal (#7)"
+    );
+    println!(
         "  readability-study [--score <JSON>]      Verify canonical modality parity or score #3 viewer study"
     );
     println!("  generate-fixture <canonical|faults> --out-dir <DIR>");
@@ -2351,6 +2354,9 @@ fn main() -> ExitCode {
         ),
         Some("verify-sealed-queue") => {
             exit_with("error", queue_cmd::cmd_verify_sealed_queue(&args[1..]))
+        }
+        Some("verify-nexmon-pcap") => {
+            exit_with("error", queue_cmd::cmd_verify_nexmon_pcap(&args[1..]))
         }
         Some("readability-study") => {
             exit_with("error", readability_cmd::cmd_readability_study(&args[1..]))
