@@ -209,7 +209,7 @@ Physical hardware qualification runs are tracked strictly separately from offlin
 
 ## 7. Documentation & Foundations Traceability
 
-- **Verification & Visual Proof:** [visual-verification.md](visual-verification.md) · [spatial-3d-verification.md](spatial-3d-verification.md) · [csi-offline-verification.md](csi-offline-verification.md)
+- **Verification & Visual Proof:** [visual-verification.md](visual-verification.md) · [spatial-3d-verification.md](spatial-3d-verification.md) · [csi-offline-verification.md](csi-offline-verification.md) · [release-authenticity.md](release-authenticity.md)
 - **Hardware & Legal Guides:** [hardware-mesh-guide.md](hardware-mesh-guide.md) · [legal-and-responsible-use.md](legal-and-responsible-use.md) · [bench-hackrf-qualification.md](bench-hackrf-qualification.md) · [bench-csi-qualification.md](bench-csi-qualification.md)
 - **Research & Design:** [research.md](research.md) · [how-wifi-sensing-works.md](how-wifi-sensing-works.md) · [visual-direction.md](visual-direction.md)
 - **PhD Foundational Library (16 Monographs):** [docs/foundations/README.md](foundations/README.md) (`01`–`16`)

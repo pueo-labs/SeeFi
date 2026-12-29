@@ -348,3 +348,120 @@ fn cli_records_freezes_and_scores_csi_without_keeping_macs_or_overclaiming() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_verifies_release_manifest_legacy_and_refuses_unlinked_strict_pq() {
+    use seefi_core::release_manifest::{
+        MLDSA87_PUBLIC_KEY_BYTES, MLDSA87_SIGNATURE_BYTES, RELEASE_MANIFEST_SCHEMA,
+        RELEASE_SIGNING_PURPOSE, TRUST_ROOTS_SCHEMA,
+    };
+    use seefi_core::sha256::{bytes_to_hex, sha256_hex};
+    use seefi_core::sha512::{sha384_hex, sha512_hex};
+
+    let tmp = env::temp_dir().join(format!("seefi-release-manifest-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let archive_path = tmp.join("seefi-linux-x86_64.tar.gz");
+    let archive_bytes = b"synthetic-seefi-cli-release-archive";
+    fs::write(&archive_path, archive_bytes).unwrap();
+
+    let roots_path = tmp.join("trust-roots.json");
+    let roots_json = format!(
+        r#"{{"schema":"{TRUST_ROOTS_SCHEMA}","policy_version":1,"keys":[{{"key_id":"root-pq-1","purpose":"{RELEASE_SIGNING_PURPOSE}","algorithm":"ml-dsa-87","state":"active","public_key_hex":"{}"}}]}}"#,
+        bytes_to_hex(&vec![0x11u8; MLDSA87_PUBLIC_KEY_BYTES])
+    );
+    fs::write(&roots_path, roots_json).unwrap();
+
+    // 1. Unsigned legacy manifest: refused in strict mode, passes with honest label in --legacy mode.
+    let legacy_manifest = tmp.join("legacy.json");
+    let legacy_json = format!(
+        r#"{{"schema":"{RELEASE_MANIFEST_SCHEMA}","package_name":"seefi","version":"0.15.2","target":"linux-x86_64","archive_name":"seefi-linux-x86_64.tar.gz","archive_bytes":{},"source_repo":"pueo-labs/SeeFi","source_commit":"{}","signing_policy":"legacy-sha256-attestation","created_utc":"2026-12-28T00:00:00Z","expires_utc":"2027-06-28T00:00:00Z","digests":{{"sha256":"{}"}}}}"#,
+        archive_bytes.len(),
+        "a".repeat(40),
+        sha256_hex(archive_bytes)
+    );
+    fs::write(&legacy_manifest, legacy_json).unwrap();
+
+    let strict_unsigned = seefi_cmd()
+        .args(["verify-release-manifest"])
+        .arg(&legacy_manifest)
+        .args(["--archive"])
+        .arg(&archive_path)
+        .args(["--trust-roots"])
+        .arg(&roots_path)
+        .args(["--target", "linux-x86_64", "--min-version", "0.15.1"])
+        .output()
+        .unwrap();
+    assert!(!strict_unsigned.status.success());
+
+    let legacy_out = seefi_cmd()
+        .args(["verify-release-manifest"])
+        .arg(&legacy_manifest)
+        .args(["--archive"])
+        .arg(&archive_path)
+        .args(["--trust-roots"])
+        .arg(&roots_path)
+        .args([
+            "--target",
+            "linux-x86_64",
+            "--min-version",
+            "0.15.1",
+            "--legacy",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        legacy_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&legacy_out.stderr)
+    );
+    let legacy_ok = String::from_utf8_lossy(&legacy_out.stdout);
+    assert!(
+        legacy_ok.contains("trust=legacy-digest-only-unauthenticated"),
+        "{legacy_ok}"
+    );
+
+    // 2. Valid ML-DSA-87 envelope + SHA-384/512 digests: fails closed honestly on unlinked PQ backend.
+    let pq_manifest = tmp.join("pq.json");
+    let pq_json = format!(
+        r#"{{"schema":"{RELEASE_MANIFEST_SCHEMA}","package_name":"seefi","version":"0.15.2","target":"linux-x86_64","archive_name":"seefi-linux-x86_64.tar.gz","archive_bytes":{},"source_repo":"pueo-labs/SeeFi","source_commit":"{}","signing_policy":"cnsa-2.0-pq-v1","created_utc":"2026-12-28T00:00:00Z","expires_utc":"2027-06-28T00:00:00Z","digests":{{"sha256":"{}","sha384":"{}","sha512":"{}"}},"signatures":[{{"key_id":"root-pq-1","algorithm":"ml-dsa-87","sig_hex":"{}"}}]}}"#,
+        archive_bytes.len(),
+        "a".repeat(40),
+        sha256_hex(archive_bytes),
+        sha384_hex(archive_bytes),
+        sha512_hex(archive_bytes),
+        bytes_to_hex(&vec![0x5Au8; MLDSA87_SIGNATURE_BYTES])
+    );
+    fs::write(&pq_manifest, pq_json).unwrap();
+
+    let strict_pq = seefi_cmd()
+        .args(["verify-release-manifest"])
+        .arg(&pq_manifest)
+        .args(["--archive"])
+        .arg(&archive_path)
+        .args(["--trust-roots"])
+        .arg(&roots_path)
+        .args(["--target", "linux-x86_64", "--min-version", "0.15.1"])
+        .output()
+        .unwrap();
+    assert!(!strict_pq.status.success());
+    let stderr = String::from_utf8_lossy(&strict_pq.stderr);
+    assert!(stderr.contains("CryptoBackendUnavailable"), "{stderr}");
+
+    // 3. Anti-rollback refuses 0.15.2 when --min-version is 0.15.3 even in --legacy mode.
+    let rollback = seefi_cmd()
+        .args(["verify-release-manifest"])
+        .arg(&legacy_manifest)
+        .args(["--archive"])
+        .arg(&archive_path)
+        .args(["--trust-roots"])
+        .arg(&roots_path)
+        .args(["--min-version", "0.15.3", "--legacy"])
+        .output()
+        .unwrap();
+    assert!(!rollback.status.success());
+    let rb_err = String::from_utf8_lossy(&rollback.stderr);
+    assert!(rb_err.contains("VersionRollback"), "{rb_err}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

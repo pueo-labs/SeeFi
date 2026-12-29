@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bench_cmds;
+mod release_cmd;
 mod repo_check;
 
 use std::env;
@@ -81,6 +82,12 @@ fn print_help() {
     println!("  self-check                              Run built-in epistemic invariant checks");
     println!(
         "  repo-check [ROOT]                       Verify docs, math fences, CI, and 0 external crates"
+    );
+    println!(
+        "  verify-release-manifest <MANIFEST> --archive <FILE> --trust-roots <ROOTS> [--target T] [--min-version V] [--legacy]"
+    );
+    println!(
+        "                                          Verify offline release manifest digests, policy, and PQ envelope"
     );
     println!("  generate-fixture <canonical|faults> --out-dir <DIR>");
     println!(
@@ -2330,6 +2337,10 @@ fn main() -> ExitCode {
         Some("kraken-fix") => exit_with("error", bench_cmds::cmd_kraken_fix(&args[1..])),
         Some("render-capture") => exit_with("error", bench_cmds::cmd_render_capture(&args[1..])),
         Some("verify-bench-tools") => exit_with("FAIL", bench_cmds::run_verify_bench_tools()),
+        Some("verify-release-manifest") => exit_with(
+            "error",
+            release_cmd::cmd_verify_release_manifest(&args[1..]),
+        ),
         Some("__mock-rti-mesh") => cmd_mock_rti_mesh(),
         Some("__mock-esp-csi") => cmd_mock_esp_csi(),
         Some("__mock-hackrf") => cmd_mock_hackrf(args.get(1).map_or("", String::as_str)),
