@@ -4,6 +4,7 @@
 
 mod bench_cmds;
 mod queue_cmd;
+mod readability_cmd;
 mod release_cmd;
 mod repo_check;
 
@@ -92,6 +93,9 @@ fn print_help() {
     );
     println!(
         "  verify-sealed-queue [PLAN_JSON]         Verify pre-registered unseen motion queue manifest (#23)"
+    );
+    println!(
+        "  readability-study [--score <JSON>]      Verify canonical modality parity or score #3 viewer study"
     );
     println!("  generate-fixture <canonical|faults> --out-dir <DIR>");
     println!(
@@ -2347,6 +2351,9 @@ fn main() -> ExitCode {
         ),
         Some("verify-sealed-queue") => {
             exit_with("error", queue_cmd::cmd_verify_sealed_queue(&args[1..]))
+        }
+        Some("readability-study") => {
+            exit_with("error", readability_cmd::cmd_readability_study(&args[1..]))
         }
         Some("__mock-rti-mesh") => cmd_mock_rti_mesh(),
         Some("__mock-esp-csi") => cmd_mock_esp_csi(),
