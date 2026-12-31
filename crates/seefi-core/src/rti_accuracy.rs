@@ -424,8 +424,12 @@ mod tests {
         assert!(nominal.open.ghosts > nominal.open.scored / 2);
         let aware = simulate(&s, 1.0, true, (6, 5)).unwrap();
         assert_eq!(aware.open.ghosts + aware.behind_wall.ghosts, 0);
-        // At this noise a single report rarely supports a detection, and that is counted.
-        assert!(aware.open.missed > aware.open.scored / 2);
+        // At 1.0 dB noise per-pixel CFAR recovers more single-reading targets without ghosts,
+        // while at heavier noise (1.8 dB) single reports still miss most points and are counted.
+        let high_noise = simulate(&s, 1.8, true, (6, 5)).unwrap();
+        assert_eq!(high_noise.open.ghosts + high_noise.behind_wall.ghosts, 0);
+        assert!(high_noise.open.missed > high_noise.open.scored / 2);
+        assert!(aware.open.missed < high_noise.open.missed);
     }
 
     #[test]

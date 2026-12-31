@@ -42,7 +42,9 @@ use seefi_core::render::{
     render_instrument_with_flash_margin, render_trace_svg,
 };
 use seefi_core::replay::{read_paired_replay, write_paired_replay};
-use seefi_core::rti::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
+use seefi_core::rti::{
+    RtiRoomGeometry, RtiSolver, canonical_rti_scatterers, verify_single_reading_cfar_suite,
+};
 use seefi_core::rti_ingest::{
     MIN_ONLINE_LINK_FRACTION, generate_mock_rti_mesh_lines, ingest_rti_mesh_stream,
 };
@@ -1027,13 +1029,46 @@ fn run_rti_verify() -> Result<(), String> {
             null_recon.hotspots.len()
         ));
     }
+    let cfar = verify_single_reading_cfar_suite().map_err(|e| e.to_string())?;
+    if cfar.uwb_cfar_recall <= cfar.uwb_legacy_recall
+        || cfar.mesh12_cfar_recall <= cfar.mesh12_legacy_recall
+    {
+        return Err(format!(
+            "single-reading CFAR did not improve recall (uwb {:.1}%->{:.1}%, mesh12 {:.1}%->{:.1}%)",
+            cfar.uwb_legacy_recall * 100.0,
+            cfar.uwb_cfar_recall * 100.0,
+            cfar.mesh12_legacy_recall * 100.0,
+            cfar.mesh12_cfar_recall * 100.0,
+        ));
+    }
+    if !cfar.empty_room_gate_passed() {
+        return Err(format!(
+            "single-reading CFAR exceeded <=1% empty-room false-hotspot cap (n={}: gauss={}, hetero={}, quant={}, heavy_tail={})",
+            cfar.empty_trials_per_regime,
+            cfar.empty_gaussian_alarms,
+            cfar.empty_hetero_alarms,
+            cfar.empty_quantized_alarms,
+            cfar.empty_heavy_tail_alarms,
+        ));
+    }
     println!(
-        "PASS: RTI through-wall solver verified (nodes={}, links={}, wall_links={}, hotspots={}, max_err={:.3}m, null_false_alarms=0)",
+        "PASS: RTI through-wall solver verified (source=SYNTHETIC, nodes={}, links={}, wall_links={}, hotspots={}, max_err={:.3}m, null_false_alarms=0, cfar_z={:.2}/{:.2}, single_reading_recall_uwb={:.1}%->{:.1}%, mesh12={:.1}%->{:.1}%, empty_stress={}/{}/{}/{} of {})",
         solver.nodes.len(),
         solver.links.len(),
         solver.links.iter().filter(|l| l.crosses_wall).count(),
         recon.hotspots.len(),
         worst_err,
+        cfar.uwb_z_threshold,
+        cfar.mesh12_z_threshold,
+        cfar.uwb_legacy_recall * 100.0,
+        cfar.uwb_cfar_recall * 100.0,
+        cfar.mesh12_legacy_recall * 100.0,
+        cfar.mesh12_cfar_recall * 100.0,
+        cfar.empty_gaussian_alarms,
+        cfar.empty_hetero_alarms,
+        cfar.empty_quantized_alarms,
+        cfar.empty_heavy_tail_alarms,
+        cfar.empty_trials_per_regime,
     );
     Ok(())
 }

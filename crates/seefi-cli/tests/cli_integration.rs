@@ -901,3 +901,20 @@ fn cli_ask_changes_and_verify_change_query_localize_movie_night_and_replay_fixtu
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_rti_verify_reports_synthetic_single_reading_cfar_and_empty_room_stress() {
+    let out = seefi_cmd().arg("rti-verify").output().unwrap();
+    assert!(
+        out.status.success(),
+        "`seefi rti-verify` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("PASS: RTI through-wall solver verified"));
+    assert!(stdout.contains("source=SYNTHETIC"));
+    assert!(stdout.contains("null_false_alarms=0"));
+    assert!(stdout.contains("cfar_z="));
+    assert!(stdout.contains("single_reading_recall_uwb="));
+    assert!(stdout.contains("empty_stress="));
+}

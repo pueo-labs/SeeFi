@@ -23,8 +23,15 @@ use crate::provenance::SourceKind;
 
 /// Smallest reconstructed attenuation reported as a hotspot.
 const MIN_ALERT: f32 = 0.72;
-/// How far above noise-only fluctuation a hotspot must stand when link noise is known.
+/// Maximum standard-deviation multiple applied to per-pixel noise under the random-field CFAR bound.
 pub const NULL_SIGMAS: f32 = 5.0;
+/// Lower floor on the random-field z-score threshold so sparse 1-link geometries stay conservative.
+pub const MIN_CFAR_SIGMAS: f32 = 3.5;
+/// Target empty-room family-wise false-hotspot probability under Gaussian link noise (0.01%).
+///
+/// Leaving a 100x buffer below the 1-in-100 empty-room limit absorbs finite calibration noise
+/// estimation, whole-dB quantization, mild heavy tails, and weak secondary sidelobe residuals.
+pub const TARGET_NULL_FWER: f64 = 0.0001;
 
 /// Physical 2D/3D room geometry and optional interior partition wall for RTI.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -146,6 +153,31 @@ pub struct RtiReconstruction {
     pub log_ts_ms: Option<u64>,
 }
 
+/// Diagnostics for per-pixel Constant False Alarm Rate (CFAR) and Adler-Taylor random-field
+/// excursion thresholding computed from the measured empty-room link noise.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RtiCfarDiagnostics {
+    /// Random-field standardized z-score threshold solved from the Adler-Taylor expected Euler
+    /// characteristic at [`TARGET_NULL_FWER`] (clamped to `[MIN_CFAR_SIGMAS, NULL_SIGMAS]`).
+    pub z_threshold: f32,
+    /// 1D boundary Lipschitz-Killing curvature `L1` of the interior noise-response manifold.
+    pub lipschitz_l1: f64,
+    /// 2D area Lipschitz-Killing curvature `L2` (effective resolution elements) of the interior field.
+    pub lipschitz_l2: f64,
+    /// Target Gaussian empty-room family-wise false-hotspot rate used to solve `z_threshold`.
+    pub target_null_fwer: f64,
+    /// Smallest per-pixel detection threshold across the interior imaging lattice, in dB units.
+    pub pixel_threshold_min: f32,
+    /// Median per-pixel detection threshold across the interior imaging lattice, in dB units.
+    pub pixel_threshold_median: f32,
+    /// Largest per-pixel detection threshold across the interior imaging lattice, in dB units.
+    pub pixel_threshold_max: f32,
+    /// Legacy room-wide flat threshold (`MIN_ALERT.max(NULL_SIGMAS * worst_null_std)`), in dB units.
+    pub legacy_worst_threshold: f32,
+    /// Exact per-pixel detection thresholds (`nx * ny`, row-major `iy * nx + ix`).
+    pub pixel_thresholds: Vec<f32>,
+}
+
 /// Precomputed exact Tikhonov-MAP Radio Tomographic Imaging solver (`Pi = C W^T (W C W^T + alpha I)^-1`).
 #[derive(Debug, Clone)]
 pub struct RtiSolver {
@@ -177,10 +209,12 @@ pub struct RtiSolver {
     gram_a: Vec<f64>,
 }
 
-/// Linear map from readings to image for one noise level, and its detection threshold.
+/// Linear map from readings to image for one noise level, with per-pixel CFAR thresholds.
 pub(crate) struct NoiseOperator {
     rows: Vec<f32>,
+    pixel_thresholds: Vec<f32>,
     alert_threshold: f32,
+    use_gp_clean: bool,
 }
 
 impl RtiSolver {
@@ -525,19 +559,62 @@ impl RtiSolver {
         source: SourceKind,
         observed_deltas: &[Option<f32>],
     ) -> Result<RtiReconstruction, CoreError> {
-        self.solve(source, observed_deltas, None)
+        self.solve(source, observed_deltas, None, false)
+            .map(|(recon, _)| recon)
     }
 
     /// Masked reconstruction that knows how noisy each link is.
     ///
-    /// Noisy links get less weight, a hotspot must exceed [`NULL_SIGMAS`] standard deviations of
-    /// what noise alone produces, and each ring follows from noise and peak curvature.
+    /// Noisy links get less weight, each pixel is gated by its own Constant False Alarm Rate
+    /// (CFAR) null standard deviation scaled by the Adler-Taylor 2D random-field excursion
+    /// threshold (bounded above by [`NULL_SIGMAS`] at [`TARGET_NULL_FWER`]), and each ring follows
+    /// from noise and peak curvature.
     pub fn reconstruct_with_noise(
         &self,
         source: SourceKind,
         observed_deltas: &[Option<f32>],
         link_std_db: &[f32],
     ) -> Result<RtiReconstruction, CoreError> {
+        self.reconstruct_with_noise_diagnostics(source, observed_deltas, link_std_db)
+            .map(|(recon, _)| recon)
+    }
+
+    /// Like [`Self::reconstruct_with_noise`], also returning the exact per-pixel CFAR and
+    /// Adler-Taylor random-field diagnostics for the active link set.
+    pub fn reconstruct_with_noise_diagnostics(
+        &self,
+        source: SourceKind,
+        observed_deltas: &[Option<f32>],
+        link_std_db: &[f32],
+    ) -> Result<(RtiReconstruction, RtiCfarDiagnostics), CoreError> {
+        self.validate_link_std(link_std_db)?;
+        let (recon, diag) = self.solve(source, observed_deltas, Some(link_std_db), false)?;
+        let diag = diag.unwrap_or_else(|| RtiCfarDiagnostics::fallback(self.nx * self.ny));
+        Ok((recon, diag))
+    }
+
+    /// Compute the per-pixel CFAR and Adler-Taylor random-field diagnostics when all links are
+    /// online with measured empty-room standard deviations `link_std_db`.
+    pub fn cfar_diagnostics(&self, link_std_db: &[f32]) -> Result<RtiCfarDiagnostics, CoreError> {
+        self.validate_link_std(link_std_db)?;
+        let (_, diag) = self.build_noise_operator_and_diag(link_std_db)?;
+        Ok(diag)
+    }
+
+    /// Legacy room-wide flat threshold (`NULL_SIGMAS * max_j null_std[j]`) reconstruction on the
+    /// same noise-weighted inverse field, exposed for offline A/B regression benchmarks.
+    pub fn reconstruct_with_legacy_global_noise(
+        &self,
+        source: SourceKind,
+        observed_deltas: &[Option<f32>],
+        link_std_db: &[f32],
+    ) -> Result<RtiReconstruction, CoreError> {
+        self.validate_link_std(link_std_db)?;
+        self.solve(source, observed_deltas, Some(link_std_db), true)
+            .map(|(recon, _)| recon)
+    }
+
+    fn validate_link_std(&self, link_std_db: &[f32]) -> Result<(), CoreError> {
         if link_std_db.len() != self.links.len()
             || link_std_db.iter().any(|s| !s.is_finite() || *s < 0.0)
         {
@@ -545,31 +622,49 @@ impl RtiSolver {
                 "RTI link noise needs one non-negative value per link".to_owned(),
             ));
         }
-        self.solve(source, observed_deltas, Some(link_std_db))
+        Ok(())
     }
 
-    /// Precompute what [`Self::reconstruct_with_noise`] derives from the noise alone, for many
-    /// readings with all links online.
-    pub(crate) fn noise_operator(&self, link_std_db: &[f32]) -> Result<NoiseOperator, CoreError> {
+    fn build_noise_operator_and_diag(
+        &self,
+        link_std_db: &[f32],
+    ) -> Result<(NoiseOperator, RtiCfarDiagnostics), CoreError> {
         let m = self.links.len();
+        let p = self.nx * self.ny;
         let mut gram = self.gram_a.clone();
         for (i, std) in link_std_db.iter().enumerate() {
             gram[i * m + i] += f64::from(std * std - self.reg_alpha).max(0.0);
         }
         let chol = cholesky_lower(&gram, m)?;
         let mut rows = Vec::with_capacity(self.cw_t.len());
-        let mut worst = 0.0f64;
+        let mut noise_rows = Vec::with_capacity(p * m);
+        let mut row_buf = vec![0.0_f64; m];
         for row in self.cw_t.chunks_exact(m) {
-            let row: Vec<f64> = row.iter().copied().map(f64::from).collect();
-            let sol = cholesky_solve(&chol, m, &row);
-            let var = sol.iter().zip(link_std_db);
-            worst = worst.max(var.map(|(s, d)| (s * f64::from(*d)).powi(2)).sum());
-            rows.extend(sol.iter().map(|s| *s as f32));
+            for (dst, &src) in row_buf.iter_mut().zip(row) {
+                *dst = f64::from(src);
+            }
+            let sol = cholesky_solve(&chol, m, &row_buf);
+            for (&s, &d) in sol.iter().zip(link_std_db) {
+                noise_rows.push(s * f64::from(d));
+                rows.push(s as f32);
+            }
         }
-        Ok(NoiseOperator {
+        let diag = compute_cfar_from_noise_rows(self.nx, self.ny, m, &noise_rows);
+        let op = NoiseOperator {
             rows,
-            alert_threshold: MIN_ALERT.max(NULL_SIGMAS * worst.sqrt() as f32),
-        })
+            alert_threshold: diag.pixel_threshold_median,
+            pixel_thresholds: diag.pixel_thresholds.clone(),
+            use_gp_clean: true,
+        };
+        Ok((op, diag))
+    }
+
+    /// Precompute what [`Self::reconstruct_with_noise`] derives from the noise alone, for many
+    /// readings with all links online.
+    pub(crate) fn noise_operator(&self, link_std_db: &[f32]) -> Result<NoiseOperator, CoreError> {
+        self.validate_link_std(link_std_db)?;
+        self.build_noise_operator_and_diag(link_std_db)
+            .map(|(op, _)| op)
     }
 
     /// Position of the strongest hotspot in one complete reading, if any.
@@ -584,17 +679,27 @@ impl RtiSolver {
 
     /// Hotspots in one complete reading, strongest first.
     pub(crate) fn hotspots_with(&self, op: &NoiseOperator, deltas: &[f32]) -> Vec<RtiHotspot> {
-        let rows = op.rows.chunks_exact(self.links.len());
-        let field: Vec<f32> = rows
-            .map(|row| {
-                row.iter()
-                    .zip(deltas)
-                    .map(|(r, d)| r * d)
-                    .sum::<f32>()
-                    .max(0.0)
-            })
-            .collect();
-        self.extract_hotspots(&field, &self.posterior_std, op.alert_threshold)
+        let m = self.links.len();
+        let field = project_field(&op.rows, m, deltas);
+        if op.use_gp_clean {
+            let online: Vec<usize> = (0..m).collect();
+            self.extract_hotspots_cfar_clean(
+                field,
+                deltas,
+                &online,
+                &op.rows,
+                &self.posterior_std,
+                &op.pixel_thresholds,
+                None,
+            )
+        } else {
+            self.extract_hotspots_with_thresholds(
+                &field,
+                &self.posterior_std,
+                None,
+                op.alert_threshold,
+            )
+        }
     }
 
     fn solve(
@@ -602,7 +707,8 @@ impl RtiSolver {
         source: SourceKind,
         observed_deltas: &[Option<f32>],
         link_std_db: Option<&[f32]>,
-    ) -> Result<RtiReconstruction, CoreError> {
+        legacy_global_threshold: bool,
+    ) -> Result<(RtiReconstruction, Option<RtiCfarDiagnostics>), CoreError> {
         let m = self.links.len();
         if observed_deltas.len() != m {
             return Err(CoreError::Render(
@@ -620,25 +726,29 @@ impl RtiSolver {
         // Fast path: all links online -> reuse precomputed linear operator Pi
         if mo == m && link_std_db.is_none() {
             let dense: Vec<f32> = observed_deltas.iter().map(|v| v.unwrap_or(0.0)).collect();
-            return self.reconstruct(source, &dense);
+            return Ok((self.reconstruct(source, &dense)?, None));
         }
 
         let p = self.nx * self.ny;
         let mut alert_threshold = MIN_ALERT;
         if mo == 0 {
-            return Ok(RtiReconstruction {
-                source,
-                nx: self.nx,
-                ny: self.ny,
-                field: vec![0.0_f32; p],
-                posterior_std: vec![1.0_f32; p],
-                link_deltas_db: vec![0.0_f32; m],
-                hotspots: Vec::new(),
-                max_value: 0.0,
-                alert_threshold,
-                online_links: 0,
-                log_ts_ms: None,
-            });
+            let diag = link_std_db.map(|_| RtiCfarDiagnostics::fallback(p));
+            return Ok((
+                RtiReconstruction {
+                    source,
+                    nx: self.nx,
+                    ny: self.ny,
+                    field: vec![0.0_f32; p],
+                    posterior_std: vec![1.0_f32; p],
+                    link_deltas_db: vec![0.0_f32; m],
+                    hotspots: Vec::new(),
+                    max_value: 0.0,
+                    alert_threshold,
+                    online_links: 0,
+                    log_ts_ms: None,
+                },
+                diag,
+            ));
         }
 
         // 1. Slice exact SPD submatrix A_OO (mo x mo) and observed vector y_O
@@ -666,9 +776,18 @@ impl RtiSolver {
         let mut max_val = 0.0_f32;
         let mut b_row = vec![0.0_f64; mo];
         let mut u_buf = vec![0.0_f64; mo];
+        let mut sol_buf = vec![0.0_f64; mo];
         // Noise mode: response of each pixel to one standard deviation of noise on each link.
-        let mut noise_rows: Vec<f64> = Vec::new();
-        let mut worst_null_var = 0.0_f64;
+        let mut noise_rows: Vec<f64> = if link_std_db.is_some() {
+            Vec::with_capacity(p * mo)
+        } else {
+            Vec::new()
+        };
+        let mut pi_rows: Vec<f32> = if link_std_db.is_some() && !legacy_global_threshold {
+            Vec::with_capacity(p * mo)
+        } else {
+            Vec::new()
+        };
 
         for j in 0..p {
             let mut sum = 0.0_f64;
@@ -698,41 +817,71 @@ impl RtiSolver {
             post_std[j] = (1.0 - explained).clamp(0.02, 1.0).sqrt() as f32;
 
             if let Some(std) = link_std_db {
-                let sol = cholesky_solve(&l_oo, mo, &b_row);
-                let mut var = 0.0;
-                for (s, &li) in sol.iter().zip(&online) {
-                    let v = s * f64::from(std[li]);
-                    var += v * v;
-                    noise_rows.push(v);
+                // Reuse u_buf = L_OO^{-1} b_row for backward substitution L_OO^T * sol = u_buf.
+                cholesky_solve_upper_into(&l_oo, mo, &u_buf, &mut sol_buf);
+                for (&s, &li) in sol_buf.iter().zip(&online) {
+                    noise_rows.push(s * f64::from(std[li]));
+                    if !legacy_global_threshold {
+                        pi_rows.push(s as f32);
+                    }
                 }
-                worst_null_var = worst_null_var.max(var);
             }
         }
 
-        if link_std_db.is_some() {
-            alert_threshold = alert_threshold.max(NULL_SIGMAS * worst_null_var.sqrt() as f32);
-        }
-        let mut hotspots = self.extract_hotspots(&field, &post_std, alert_threshold);
-        if link_std_db.is_some() {
-            for h in &mut hotspots {
-                h.uncertainty_radius_m = self.ring_from_noise(&field, &noise_rows, mo, h);
+        let diag = if link_std_db.is_some() {
+            let d = compute_cfar_from_noise_rows(self.nx, self.ny, mo, &noise_rows);
+            alert_threshold = if legacy_global_threshold {
+                d.legacy_worst_threshold
+            } else {
+                d.pixel_threshold_median
+            };
+            Some(d)
+        } else {
+            None
+        };
+
+        let hotspots = match (&diag, legacy_global_threshold) {
+            (Some(d), false) => {
+                let y_f32: Vec<f32> = y_o.iter().map(|&v| v as f32).collect();
+                self.extract_hotspots_cfar_clean(
+                    field.clone(),
+                    &y_f32,
+                    &online,
+                    &pi_rows,
+                    &post_std,
+                    &d.pixel_thresholds,
+                    Some(&noise_rows),
+                )
             }
-        }
+            _ => {
+                let mut spots =
+                    self.extract_hotspots_with_thresholds(&field, &post_std, None, alert_threshold);
+                if link_std_db.is_some() {
+                    for h in &mut spots {
+                        h.uncertainty_radius_m = self.ring_from_noise(&field, &noise_rows, mo, h);
+                    }
+                }
+                spots
+            }
+        };
         let link_deltas_db = observed_deltas.iter().map(|v| v.unwrap_or(0.0)).collect();
 
-        Ok(RtiReconstruction {
-            source,
-            nx: self.nx,
-            ny: self.ny,
-            field,
-            posterior_std: post_std,
-            link_deltas_db,
-            hotspots,
-            max_value: max_val,
-            alert_threshold,
-            online_links: mo,
-            log_ts_ms: None,
-        })
+        Ok((
+            RtiReconstruction {
+                source,
+                nx: self.nx,
+                ny: self.ny,
+                field,
+                posterior_std: post_std,
+                link_deltas_db,
+                hotspots,
+                max_value: max_val,
+                alert_threshold,
+                online_links: mo,
+                log_ts_ms: None,
+            },
+            diag,
+        ))
     }
 
     /// Nominal radius widened by noise, which moves a maximum by its gradient over the curvature.
@@ -758,17 +907,162 @@ impl RtiSolver {
         noise.hypot(f64::from(h.uncertainty_radius_m)).min(limit) as f32
     }
 
+    /// Per-pixel CFAR peak extraction with iterative GP-CLEAN sidelobe deconvolution.
+    ///
+    /// After accepting the strongest CFAR-significant peak at pixel `p`, subtracts the exact
+    /// Gaussian-process prior template `a * (C W^T)_{p, O}` from the link residual and
+    /// re-projects the field. Deterministic Tikhonov streak sidelobes along shadowed links vanish
+    /// while genuine secondary people remain above their local CFAR thresholds.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_hotspots_cfar_clean(
+        &self,
+        mut current_field: Vec<f32>,
+        y_online: &[f32],
+        online: &[usize],
+        pi_rows: &[f32],
+        post_std: &[f32],
+        pixel_thresholds: &[f32],
+        noise_rows: Option<&[f64]>,
+    ) -> Vec<RtiHotspot> {
+        let mo = online.len();
+        let mut residual_y = y_online.to_vec();
+        let mut hotspots: Vec<RtiHotspot> = Vec::new();
+
+        for _ in 0..4 {
+            let mut best: Option<(usize, usize, f32, f32)> = None;
+            for iy in 1..(self.ny - 1) {
+                for ix in 1..(self.nx - 1) {
+                    let idx = iy * self.nx + ix;
+                    let v = current_field[idx];
+                    let thr = pixel_thresholds[idx];
+                    if v < thr {
+                        continue;
+                    }
+                    let mut is_local_max = true;
+                    'nbr: for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let ny_i = (iy as i32 + dy) as usize;
+                            let nx_i = (ix as i32 + dx) as usize;
+                            if current_field[ny_i * self.nx + nx_i] > v {
+                                is_local_max = false;
+                                break 'nbr;
+                            }
+                        }
+                    }
+                    if !is_local_max {
+                        continue;
+                    }
+                    let cx = self.xs[ix];
+                    let cy = self.ys[iy];
+                    if hotspots
+                        .iter()
+                        .any(|h| (h.x_m - cx).hypot(h.y_m - cy) < 0.95)
+                    {
+                        continue;
+                    }
+                    let rank = v / thr.max(1e-6);
+                    let better = match best {
+                        None => true,
+                        Some((_, _, b_peak, b_rank)) => {
+                            rank > b_rank || (rank == b_rank && v > b_peak)
+                        }
+                    };
+                    if better {
+                        best = Some((ix, iy, v, rank));
+                    }
+                }
+            }
+
+            let Some((ix, iy, peak, _)) = best else {
+                break;
+            };
+            let idx = iy * self.nx + ix;
+            let std_here = post_std[idx];
+            let mut spot = RtiHotspot {
+                x_m: self.xs[ix],
+                y_m: self.ys[iy],
+                peak_attenuation: peak,
+                uncertainty_radius_m: (0.28 + 0.42 * std_here).clamp(0.28, 0.85),
+                behind_wall: self.ys[iy] > self.room.partition_y_m,
+            };
+            if let Some(rows) = noise_rows {
+                spot.uncertainty_radius_m = self.ring_from_noise(&current_field, rows, mo, &spot);
+            }
+            hotspots.push(spot);
+            if hotspots.len() >= 4 || mo == 0 {
+                break;
+            }
+
+            // Subtract compact torso-scale Fresnel link template (r <= 0.30 m) using the exact
+            // forward weight matrix W, scaled by its reconstructed response at `idx`. Unlike the
+            // wide spatial prior C*W^T, this only touches links physically crossing this person.
+            let p = self.nx * self.ny;
+            let px0 = self.xs[ix];
+            let py0 = self.ys[iy];
+            let mut h_local = vec![0.0_f64; mo];
+            for ny_k in iy.saturating_sub(3)..=(iy + 3).min(self.ny - 1) {
+                let dy = self.ys[ny_k] - py0;
+                for nx_k in ix.saturating_sub(3)..=(ix + 3).min(self.nx - 1) {
+                    let dx = self.xs[nx_k] - px0;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 > 0.30 * 0.30 {
+                        continue;
+                    }
+                    let g = f64::from((-0.5 * r2 / (0.16 * 0.16)).exp());
+                    let k = ny_k * self.nx + nx_k;
+                    for (r, &li) in online.iter().enumerate() {
+                        let w = self.weights[li * p + k];
+                        if w > 0.0 {
+                            h_local[r] += g * f64::from(w);
+                        }
+                    }
+                }
+            }
+            let pi_row = &pi_rows[idx * mo..(idx + 1) * mo];
+            let mut denom = 0.0_f64;
+            for (r, &h) in h_local.iter().enumerate() {
+                denom += f64::from(pi_row[r]) * h;
+            }
+            if !denom.is_finite() || denom <= 1e-9 {
+                break;
+            }
+            let amp = (f64::from(peak) / denom) as f32;
+            for (r, &h) in h_local.iter().enumerate() {
+                residual_y[r] -= amp * (h as f32);
+            }
+            current_field = project_field(pi_rows, mo, &residual_y);
+        }
+
+        hotspots
+    }
+
     fn extract_hotspots(
         &self,
         field: &[f32],
         post_std: &[f32],
         alert_threshold: f32,
     ) -> Vec<RtiHotspot> {
-        let mut candidates: Vec<(usize, usize, f32)> = Vec::new();
+        self.extract_hotspots_with_thresholds(field, post_std, None, alert_threshold)
+    }
+
+    fn extract_hotspots_with_thresholds(
+        &self,
+        field: &[f32],
+        post_std: &[f32],
+        pixel_thresholds: Option<&[f32]>,
+        scalar_threshold: f32,
+    ) -> Vec<RtiHotspot> {
+        // Tuple: (ix, iy, attenuation_peak, ranking_score)
+        let mut candidates: Vec<(usize, usize, f32, f32)> = Vec::new();
         for iy in 1..(self.ny - 1) {
             for ix in 1..(self.nx - 1) {
-                let v = field[iy * self.nx + ix];
-                if v < alert_threshold {
+                let idx = iy * self.nx + ix;
+                let v = field[idx];
+                let thr = pixel_thresholds.map_or(scalar_threshold, |t| t[idx]);
+                if v < thr {
                     continue;
                 }
                 let mut is_local_max = true;
@@ -786,14 +1080,21 @@ impl RtiSolver {
                     }
                 }
                 if is_local_max {
-                    candidates.push((ix, iy, v));
+                    // Under per-pixel CFAR, rank peaks by excess ratio above their local threshold
+                    // so genuine interior detections beat borderline noisy-corner peaks.
+                    let rank = if pixel_thresholds.is_some() {
+                        v / thr.max(1e-6)
+                    } else {
+                        v
+                    };
+                    candidates.push((ix, iy, v, rank));
                 }
             }
         }
-        candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+        candidates.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| b.2.total_cmp(&a.2)));
 
         let mut hotspots: Vec<RtiHotspot> = Vec::new();
-        for (ix, iy, peak) in candidates {
+        for (ix, iy, peak, _) in candidates {
             let cx = self.xs[ix];
             let cy = self.ys[iy];
             if hotspots
@@ -816,6 +1117,239 @@ impl RtiSolver {
             }
         }
         hotspots
+    }
+}
+
+fn project_field(pi_rows: &[f32], mo: usize, deltas: &[f32]) -> Vec<f32> {
+    pi_rows
+        .chunks_exact(mo)
+        .map(|row| {
+            row.iter()
+                .zip(deltas)
+                .map(|(r, d)| r * d)
+                .sum::<f32>()
+                .max(0.0)
+        })
+        .collect()
+}
+
+impl RtiCfarDiagnostics {
+    fn fallback(pixels: usize) -> Self {
+        Self {
+            z_threshold: MIN_CFAR_SIGMAS,
+            lipschitz_l1: 0.0,
+            lipschitz_l2: 0.0,
+            target_null_fwer: TARGET_NULL_FWER,
+            pixel_threshold_min: MIN_ALERT,
+            pixel_threshold_median: MIN_ALERT,
+            pixel_threshold_max: MIN_ALERT,
+            legacy_worst_threshold: MIN_ALERT,
+            pixel_thresholds: vec![MIN_ALERT; pixels],
+        }
+    }
+}
+
+/// Upper tail probability `P(Z > z)` of a standard normal random variable for `z >= 0`.
+///
+/// Uses Abramowitz & Stegun 7.1.26 for `erfc(z / sqrt(2))` (max absolute error `< 1.5e-7`).
+fn normal_upper_tail(z: f64) -> f64 {
+    if z <= 0.0 {
+        return 0.5;
+    }
+    let x = z * core::f64::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    (0.5 * poly * (-x * x).exp()).clamp(0.0, 0.5)
+}
+
+/// Adler-Taylor / Worsley 2D expected Euler characteristic upper bound on `P(sup Z > t)`
+/// for a unit-variance smooth Gaussian random field with Lipschitz-Killing curvatures `l1`, `l2`.
+fn expected_euler_2d(t: f64, l1: f64, l2: f64) -> f64 {
+    let tail = normal_upper_tail(t);
+    let exp_term = (-0.5 * t * t).exp();
+    let inv_two_pi = 1.0 / core::f64::consts::TAU;
+    let inv_two_pi_3_2 = inv_two_pi / core::f64::consts::TAU.sqrt();
+    tail + l1 * inv_two_pi * exp_term + l2 * inv_two_pi_3_2 * t * exp_term
+}
+
+/// Solve `expected_euler_2d(z, l1, l2) <= target_fwer` on `[MIN_CFAR_SIGMAS, NULL_SIGMAS]`.
+fn solve_random_field_z_threshold(l1: f64, l2: f64, target_fwer: f64) -> f32 {
+    let mut lo = f64::from(MIN_CFAR_SIGMAS);
+    let mut hi = f64::from(NULL_SIGMAS);
+    if expected_euler_2d(lo, l1, l2) <= target_fwer {
+        return MIN_CFAR_SIGMAS;
+    }
+    if expected_euler_2d(hi, l1, l2) >= target_fwer {
+        return NULL_SIGMAS;
+    }
+    for _ in 0..56 {
+        let mid = 0.5 * (lo + hi);
+        if expected_euler_2d(mid, l1, l2) > target_fwer {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi as f32
+}
+
+fn unit_chord_len(u_rows: &[f64], mo: usize, a: usize, b: usize) -> f64 {
+    let ua = &u_rows[a * mo..(a + 1) * mo];
+    let ub = &u_rows[b * mo..(b + 1) * mo];
+    let mut sum_sq = 0.0_f64;
+    for (&x, &y) in ua.iter().zip(ub) {
+        let d = y - x;
+        sum_sq += d * d;
+    }
+    sum_sq.sqrt()
+}
+
+fn unit_triangle_area(u_rows: &[f64], mo: usize, p: usize, q: usize, r: usize) -> f64 {
+    let up = &u_rows[p * mo..(p + 1) * mo];
+    let uq = &u_rows[q * mo..(q + 1) * mo];
+    let ur = &u_rows[r * mo..(r + 1) * mo];
+    let mut e1_sq = 0.0_f64;
+    let mut e2_sq = 0.0_f64;
+    let mut dot = 0.0_f64;
+    for i in 0..mo {
+        let e1 = uq[i] - up[i];
+        let e2 = ur[i] - up[i];
+        e1_sq += e1 * e1;
+        e2_sq += e2 * e2;
+        dot += e1 * e2;
+    }
+    0.5 * (e1_sq * e2_sq - dot * dot).max(0.0).sqrt()
+}
+
+/// Compute per-pixel CFAR thresholds and exact Lipschitz-Killing curvatures from `noise_rows`
+/// (`(nx * ny) x mo`, where `noise_rows[j * mo + r] = Pi_{j,r} * std_r`).
+fn compute_cfar_from_noise_rows(
+    nx: usize,
+    ny: usize,
+    mo: usize,
+    noise_rows: &[f64],
+) -> RtiCfarDiagnostics {
+    let p = nx * ny;
+    if mo == 0 || noise_rows.len() != p * mo {
+        return RtiCfarDiagnostics::fallback(p);
+    }
+
+    let mut null_std = vec![0.0_f64; p];
+    let mut unit_rows = vec![0.0_f64; p * mo];
+    let mut valid = vec![false; p];
+    let mut worst_null_std = 0.0_f64;
+    let mut any_valid_interior = false;
+
+    for j in 0..p {
+        let row = &noise_rows[j * mo..(j + 1) * mo];
+        let var: f64 = row.iter().map(|&v| v * v).sum();
+        let std = var.sqrt();
+        null_std[j] = std;
+        worst_null_std = worst_null_std.max(std);
+        if std > 1e-12 {
+            let inv = 1.0 / std;
+            let dst = &mut unit_rows[j * mo..(j + 1) * mo];
+            for (d, &v) in dst.iter_mut().zip(row) {
+                *d = v * inv;
+            }
+            valid[j] = true;
+            let ix = j % nx;
+            let iy = j / nx;
+            if ix >= 1 && ix + 1 < nx && iy >= 1 && iy + 1 < ny {
+                any_valid_interior = true;
+            }
+        }
+    }
+
+    let legacy_worst_threshold = MIN_ALERT.max(NULL_SIGMAS * worst_null_std as f32);
+    if !any_valid_interior || nx < 3 || ny < 3 {
+        let mut fallback = RtiCfarDiagnostics::fallback(p);
+        fallback.legacy_worst_threshold = legacy_worst_threshold;
+        return fallback;
+    }
+
+    // 2D area Lipschitz-Killing curvature L2 on the interior detection lattice [1..nx-1) x [1..ny-1).
+    let mut l2 = 0.0_f64;
+    for iy in 1..(ny - 2) {
+        for ix in 1..(nx - 2) {
+            let a = iy * nx + ix;
+            let b = a + 1;
+            let c = a + nx;
+            let d = c + 1;
+            if valid[a] && valid[b] && valid[c] {
+                l2 += unit_triangle_area(&unit_rows, mo, a, b, c);
+            }
+            if valid[d] && valid[c] && valid[b] {
+                l2 += unit_triangle_area(&unit_rows, mo, d, c, b);
+            }
+        }
+    }
+
+    // 1D boundary Lipschitz-Killing curvature L1 = half the perimeter of the interior lattice.
+    let mut perim = 0.0_f64;
+    let top_y = 1;
+    let bot_y = ny - 2;
+    let left_x = 1;
+    let right_x = nx - 2;
+    for ix in left_x..right_x {
+        let a = top_y * nx + ix;
+        let b = a + 1;
+        if valid[a] && valid[b] {
+            perim += unit_chord_len(&unit_rows, mo, a, b);
+        }
+        let c = bot_y * nx + ix;
+        let d = c + 1;
+        if valid[c] && valid[d] {
+            perim += unit_chord_len(&unit_rows, mo, c, d);
+        }
+    }
+    for iy in top_y..bot_y {
+        let a = iy * nx + left_x;
+        let b = a + nx;
+        if valid[a] && valid[b] {
+            perim += unit_chord_len(&unit_rows, mo, a, b);
+        }
+        let c = iy * nx + right_x;
+        let d = c + nx;
+        if valid[c] && valid[d] {
+            perim += unit_chord_len(&unit_rows, mo, c, d);
+        }
+    }
+    let l1 = 0.5 * perim;
+    let z_threshold = solve_random_field_z_threshold(l1, l2, TARGET_NULL_FWER);
+
+    let pixel_thresholds: Vec<f32> = null_std
+        .iter()
+        .map(|&s| MIN_ALERT.max(z_threshold * s as f32))
+        .collect();
+
+    let mut interior: Vec<f32> = Vec::with_capacity((nx - 2) * (ny - 2));
+    for iy in 1..(ny - 1) {
+        for ix in 1..(nx - 1) {
+            interior.push(pixel_thresholds[iy * nx + ix]);
+        }
+    }
+    interior.sort_by(f32::total_cmp);
+    let pixel_threshold_min = interior.first().copied().unwrap_or(MIN_ALERT);
+    let pixel_threshold_median = interior
+        .get(interior.len() / 2)
+        .copied()
+        .unwrap_or(MIN_ALERT);
+    let pixel_threshold_max = interior.last().copied().unwrap_or(MIN_ALERT);
+
+    RtiCfarDiagnostics {
+        z_threshold,
+        lipschitz_l1: l1,
+        lipschitz_l2: l2,
+        target_null_fwer: TARGET_NULL_FWER,
+        pixel_threshold_min,
+        pixel_threshold_median,
+        pixel_threshold_max,
+        legacy_worst_threshold,
+        pixel_thresholds,
     }
 }
 
@@ -939,6 +1473,12 @@ fn cholesky_solve(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
         y[i] = sum / l[i * n + i];
     }
     let mut x = vec![0.0_f64; n];
+    cholesky_solve_upper_into(l, n, &y, &mut x);
+    x
+}
+
+/// Solve `L^T * x = y` in place given lower Cholesky factor `L`.
+fn cholesky_solve_upper_into(l: &[f64], n: usize, y: &[f64], x: &mut [f64]) {
     for i in (0..n).rev() {
         let mut sum = y[i];
         for k in (i + 1)..n {
@@ -946,20 +1486,402 @@ fn cholesky_solve(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
         }
         x[i] = sum / l[i * n + i];
     }
-    x
+}
+
+/// Offline synthetic A/B comparison of per-pixel CFAR vs legacy room-wide flat thresholding
+/// for single-reading RTI detection and empty-room false-hotspot control (#8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SingleReadingCfarReport {
+    /// Provenance of the benchmark fixtures (always [`SourceKind::Synthetic`]).
+    pub source: SourceKind,
+    /// Solved Adler-Taylor z-score threshold for the 16-link UWB-style square room.
+    pub uwb_z_threshold: f32,
+    /// Solved Adler-Taylor z-score threshold for the 12-node 66-link through-wall room.
+    pub mesh12_z_threshold: f32,
+    /// Legacy global-worst threshold (dB) on the heterogeneous 16-link fixture.
+    pub uwb_legacy_threshold: f32,
+    /// Median per-pixel CFAR threshold (dB) on the heterogeneous 16-link fixture.
+    pub uwb_cfar_median_threshold: f32,
+    /// Single-reading detection recall under legacy global-worst threshold (16-link fixture).
+    pub uwb_legacy_recall: f64,
+    /// Single-reading detection recall under per-pixel CFAR (16-link fixture).
+    pub uwb_cfar_recall: f64,
+    /// Single-reading detection recall under legacy global-worst threshold (12-node fixture).
+    pub mesh12_legacy_recall: f64,
+    /// Single-reading detection recall under per-pixel CFAR (12-node fixture).
+    pub mesh12_cfar_recall: f64,
+    /// Empty-room images with any false hotspot out of `empty_trials_per_regime` (ideal Gaussian).
+    pub empty_gaussian_alarms: usize,
+    /// Empty-room images with any false hotspot (4x heterogeneous link noise).
+    pub empty_hetero_alarms: usize,
+    /// Empty-room images with any false hotspot (whole-dB quantized ESP32-like RSS).
+    pub empty_quantized_alarms: usize,
+    /// Empty-room images with any false hotspot (heavy-tailed Student-t nu=12 + finite N=100 cal).
+    pub empty_heavy_tail_alarms: usize,
+    /// Number of empty-room images evaluated per stress regime.
+    pub empty_trials_per_regime: usize,
+}
+
+impl SingleReadingCfarReport {
+    /// True when every empty-room stress regime stays at or below 1 in 100 images (`<= 1%`).
+    #[must_use]
+    pub fn empty_room_gate_passed(&self) -> bool {
+        let cap = self.empty_trials_per_regime / 100;
+        self.empty_gaussian_alarms <= cap
+            && self.empty_hetero_alarms <= cap
+            && self.empty_quantized_alarms <= cap
+            && self.empty_heavy_tail_alarms <= cap
+    }
+}
+
+/// Deterministic PRNG for synthetic single-reading CFAR verification (SplitMix64 + Box-Muller).
+struct CfarRng(u64);
+
+impl CfarRng {
+    fn next_u01(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+    }
+
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_u01().clamp(1e-12, 1.0);
+        let u2 = self.next_u01();
+        (-2.0 * u1.ln()).sqrt() * (core::f64::consts::TAU * u2).cos()
+    }
+
+    /// Unit-variance Student-t variate with `df = 12` degrees of freedom (`Var = 1.0`).
+    fn next_unit_student_t12(&mut self) -> f64 {
+        let z = self.next_normal();
+        let mut chi2 = 0.0_f64;
+        for _ in 0..12 {
+            let g = self.next_normal();
+            chi2 += g * g;
+        }
+        // Raw t_12 has variance df / (df - 2) = 12 / 10 = 1.2; scale by sqrt(10 / 12) for unit var.
+        let scale = (10.0_f64 / 12.0_f64).sqrt();
+        z / (chi2 / 12.0).sqrt() * scale
+    }
+}
+
+/// Evaluate single-reading per-pixel CFAR detection against the legacy room-wide flat threshold
+/// across synthetic 16-link UWB-style and 12-node through-wall fixtures plus four empty-room
+/// stress regimes (`SourceKind::Synthetic`; does not claim unseen real-room calibration).
+pub fn verify_single_reading_cfar_suite() -> Result<SingleReadingCfarReport, CoreError> {
+    // 1. 16-link UWB-style 3m x 3m geometry (4 TX on y=-1.5m, 4 RX on y=+1.5m) with realistic
+    //    heterogeneous link RSS noise (0.55..2.15 dB across links).
+    let uwb_room = RtiRoomGeometry {
+        width_m: 3.0,
+        depth_m: 3.0,
+        partition_y_m: 3.0,
+        partition_loss_db: 0.0,
+        ..RtiRoomGeometry::default()
+    };
+    let uwb_nodes: Vec<RtiNode> = (0..8)
+        .map(|id| RtiNode {
+            id,
+            x_m: (id % 4) as f32 - 1.5,
+            y_m: if id < 4 { -1.5 } else { 1.5 },
+            z_m: uwb_room.sensor_z_m,
+        })
+        .collect();
+    let uwb_solver = RtiSolver::build(uwb_room, uwb_nodes, 30, 30, 0.14, 0.85, 0.22)?;
+    let uwb_std: Vec<f32> = uwb_solver
+        .links
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            // Same-side links are inactive (high noise, like UWB TX-RX only); cross links vary 1.1..3.5 dB.
+            let same_side = (l.a < 4 && l.b < 4) || (l.a >= 4 && l.b >= 4);
+            if same_side {
+                1e3
+            } else {
+                1.1 + 0.15 * ((i * 7) % 17) as f32
+            }
+        })
+        .collect();
+    let (uwb_op, uwb_diag) = uwb_solver.build_noise_operator_and_diag(&uwb_std)?;
+    let uwb_legacy_op = NoiseOperator {
+        rows: uwb_op.rows.clone(),
+        pixel_thresholds: vec![uwb_diag.legacy_worst_threshold; uwb_solver.nx * uwb_solver.ny],
+        alert_threshold: uwb_diag.legacy_worst_threshold,
+        use_gp_clean: false,
+    };
+
+    // Single-reading 1-, 2-, and 3-person scenes using the published person_loss model
+    // (6 scenes x 25 realizations = 150 single readings, 275 total person instances).
+    let uwb_scenes: [&[(f32, f32)]; 6] = [
+        &[(-0.7, -0.5)],
+        &[(0.0, 0.0)],
+        &[(0.7, 0.5)],
+        &[(-0.8, -0.5), (0.8, 0.5)],
+        &[(-0.6, 0.6), (0.7, -0.6)],
+        &[(-0.9, -0.6), (0.0, 0.1), (0.9, 0.6)],
+    ];
+    let mut rng = CfarRng(0xCF48_0001);
+    let (mut uwb_cfar_hits, mut uwb_legacy_hits, mut uwb_total) = (0usize, 0usize, 0usize);
+    for targets in uwb_scenes {
+        let link_models: Vec<(f32, f32)> = uwb_solver
+            .links
+            .iter()
+            .zip(&uwb_std)
+            .map(|(l, &s)| {
+                if s > 500.0 {
+                    (0.0, 0.0)
+                } else {
+                    let a = &uwb_solver.nodes[l.a];
+                    let b = &uwb_solver.nodes[l.b];
+                    let mut loss = 0.0_f32;
+                    let mut spread_sq = 0.0_f32;
+                    for &p in targets {
+                        let (dl, ds) = crate::layout::person_loss(a, b, p);
+                        loss += dl;
+                        spread_sq += ds * ds;
+                    }
+                    (loss, spread_sq.sqrt())
+                }
+            })
+            .collect();
+        for _ in 0..25 {
+            let noisy: Vec<f32> = link_models
+                .iter()
+                .zip(&uwb_std)
+                .map(|(&(loss, spread), &s)| {
+                    if s > 500.0 {
+                        0.0
+                    } else {
+                        loss + spread * rng.next_normal() as f32 + s * rng.next_normal() as f32
+                    }
+                })
+                .collect();
+            let count_hits = |spots: &[RtiHotspot]| -> usize {
+                let used = &spots[..spots.len().min(targets.len())];
+                targets
+                    .iter()
+                    .filter(|&&(tx, ty)| {
+                        used.iter().any(|h| (h.x_m - tx).hypot(h.y_m - ty) <= 0.90)
+                    })
+                    .count()
+            };
+            uwb_cfar_hits += count_hits(&uwb_solver.hotspots_with(&uwb_op, &noisy));
+            uwb_legacy_hits += count_hits(&uwb_solver.hotspots_with(&uwb_legacy_op, &noisy));
+            uwb_total += targets.len();
+        }
+    }
+
+    // 2. 12-node 66-link through-wall room with heterogeneous wall/corner noise (1.4..4.2 dB).
+    let mesh12 = RtiSolver::build_default(RtiRoomGeometry::default())?;
+    let mesh12_std: Vec<f32> = mesh12
+        .links
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let base = if l.crosses_wall { 2.0 } else { 1.4 };
+            if i % 6 == 0 { base + 2.2 } else { base }
+        })
+        .collect();
+    let (mesh12_op, mesh12_diag) = mesh12.build_noise_operator_and_diag(&mesh12_std)?;
+    let mesh12_legacy_op = NoiseOperator {
+        rows: mesh12_op.rows.clone(),
+        pixel_thresholds: vec![mesh12_diag.legacy_worst_threshold; mesh12.nx * mesh12.ny],
+        alert_threshold: mesh12_diag.legacy_worst_threshold,
+        use_gp_clean: false,
+    };
+
+    let mesh12_positions = [
+        (-1.4, -1.0),
+        (0.0, -1.1),
+        (1.3, -0.9),
+        (-1.1, 1.2),
+        (0.8, 1.3),
+    ];
+    let (mut m12_cfar_hits, mut m12_legacy_hits, mut m12_total) = (0usize, 0usize, 0usize);
+    for &(tx, ty) in &mesh12_positions {
+        let link_models: Vec<(f32, f32)> = mesh12
+            .links
+            .iter()
+            .map(|l| crate::layout::person_loss(&mesh12.nodes[l.a], &mesh12.nodes[l.b], (tx, ty)))
+            .collect();
+        for _ in 0..24 {
+            let noisy: Vec<f32> = link_models
+                .iter()
+                .zip(&mesh12_std)
+                .map(|(&(loss, spread), &s)| {
+                    loss + spread * rng.next_normal() as f32 + s * rng.next_normal() as f32
+                })
+                .collect();
+            let hit =
+                |spots: &[RtiHotspot]| spots.iter().any(|h| (h.x_m - tx).hypot(h.y_m - ty) <= 0.90);
+            m12_cfar_hits += usize::from(hit(&mesh12.hotspots_with(&mesh12_op, &noisy)));
+            m12_legacy_hits += usize::from(hit(&mesh12.hotspots_with(&mesh12_legacy_op, &noisy)));
+            m12_total += 1;
+        }
+    }
+
+    // 3. Four empty-room false-hotspot stress regimes (300 images each = 1,200 empty images).
+    let trials = 300usize;
+    let uniform_std = vec![1.0_f32; mesh12.links.len()];
+    let uniform_op = mesh12.noise_operator(&uniform_std)?;
+
+    let mut empty_gaussian_alarms = 0usize;
+    for _ in 0..trials {
+        let y: Vec<f32> = uniform_std
+            .iter()
+            .map(|&s| s * rng.next_normal() as f32)
+            .collect();
+        if !mesh12.hotspots_with(&uniform_op, &y).is_empty() {
+            empty_gaussian_alarms += 1;
+        }
+    }
+
+    let mut empty_hetero_alarms = 0usize;
+    for _ in 0..trials {
+        let y: Vec<f32> = mesh12_std
+            .iter()
+            .map(|&s| s * rng.next_normal() as f32)
+            .collect();
+        if !mesh12.hotspots_with(&mesh12_op, &y).is_empty() {
+            empty_hetero_alarms += 1;
+        }
+    }
+
+    // Whole-dB quantized ESP32-like readings (baseline calibrated from 100 empty frames).
+    let mut empty_quantized_alarms = 0usize;
+    {
+        let n_cal = 100usize;
+        let m = mesh12.links.len();
+        let mut cal_frames: Vec<Vec<f32>> = Vec::with_capacity(n_cal);
+        for _ in 0..n_cal {
+            cal_frames.push(
+                (0..m)
+                    .map(|_| (-62.0 + 1.1 * rng.next_normal() as f32).round())
+                    .collect(),
+            );
+        }
+        let mut means = vec![0.0_f32; m];
+        let mut est_std = vec![0.0_f32; m];
+        for l in 0..m {
+            let mean = cal_frames.iter().map(|f| f[l]).sum::<f32>() / n_cal as f32;
+            means[l] = mean;
+            let ss: f32 = cal_frames.iter().map(|f| (f[l] - mean).powi(2)).sum();
+            est_std[l] = (ss / (n_cal - 1) as f32).sqrt().max(0.5);
+        }
+        let quant_op = mesh12.noise_operator(&est_std)?;
+        for _ in 0..trials {
+            let y: Vec<f32> = (0..m)
+                .map(|l| means[l] - (-62.0 + 1.1 * rng.next_normal() as f32).round())
+                .collect();
+            if !mesh12.hotspots_with(&quant_op, &y).is_empty() {
+                empty_quantized_alarms += 1;
+            }
+        }
+    }
+
+    // Heavy-tailed Student-t (df = 12) + finite-sample N=100 calibration on 16-link UWB geometry.
+    let mut empty_heavy_tail_alarms = 0usize;
+    {
+        let n_cal = 100usize;
+        let m = uwb_solver.links.len();
+        let mut cal_frames: Vec<Vec<f32>> = Vec::with_capacity(n_cal);
+        for _ in 0..n_cal {
+            cal_frames.push(
+                uwb_std
+                    .iter()
+                    .map(|&s| {
+                        if s > 500.0 {
+                            0.0
+                        } else {
+                            s * rng.next_unit_student_t12() as f32
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        let mut means = vec![0.0_f32; m];
+        let mut est_std = vec![1e3_f32; m];
+        for l in 0..m {
+            if uwb_std[l] > 500.0 {
+                continue;
+            }
+            let mean = cal_frames.iter().map(|f| f[l]).sum::<f32>() / n_cal as f32;
+            means[l] = mean;
+            let ss: f32 = cal_frames.iter().map(|f| (f[l] - mean).powi(2)).sum();
+            est_std[l] = (ss / (n_cal - 1) as f32).sqrt().max(0.25);
+        }
+        let ht_op = uwb_solver.noise_operator(&est_std)?;
+        for _ in 0..trials {
+            let y: Vec<f32> = (0..m)
+                .map(|l| {
+                    if uwb_std[l] > 500.0 {
+                        0.0
+                    } else {
+                        uwb_std[l] * rng.next_unit_student_t12() as f32 - means[l]
+                    }
+                })
+                .collect();
+            if !uwb_solver.hotspots_with(&ht_op, &y).is_empty() {
+                empty_heavy_tail_alarms += 1;
+            }
+        }
+    }
+
+    Ok(SingleReadingCfarReport {
+        source: SourceKind::Synthetic,
+        uwb_z_threshold: uwb_diag.z_threshold,
+        mesh12_z_threshold: mesh12_diag.z_threshold,
+        uwb_legacy_threshold: uwb_diag.legacy_worst_threshold,
+        uwb_cfar_median_threshold: uwb_diag.pixel_threshold_median,
+        uwb_legacy_recall: uwb_legacy_hits as f64 / uwb_total as f64,
+        uwb_cfar_recall: uwb_cfar_hits as f64 / uwb_total as f64,
+        mesh12_legacy_recall: m12_legacy_hits as f64 / m12_total as f64,
+        mesh12_cfar_recall: m12_cfar_hits as f64 / m12_total as f64,
+        empty_gaussian_alarms,
+        empty_hetero_alarms,
+        empty_quantized_alarms,
+        empty_heavy_tail_alarms,
+        empty_trials_per_regime: trials,
+    })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{RtiRoomGeometry, RtiSolver, canonical_rti_scatterers};
+    use super::{
+        MIN_ALERT, MIN_CFAR_SIGMAS, NULL_SIGMAS, RtiRoomGeometry, RtiSolver, SyntheticScatterer,
+        TARGET_NULL_FWER, canonical_rti_scatterers, normal_upper_tail,
+        verify_single_reading_cfar_suite,
+    };
     use crate::provenance::SourceKind;
+
+    #[test]
+    fn normal_upper_tail_matches_tabulated_values() {
+        let cases = [
+            (0.0, 0.5),
+            (1.0, 0.158_655_25),
+            (2.0, 0.022_750_13),
+            (3.0, 0.001_349_90),
+            (4.0, 0.000_031_67),
+            (5.0, 0.000_000_29),
+        ];
+        for (z, expected) in cases {
+            let got = normal_upper_tail(z);
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "normal_upper_tail({z}) = {got}, expected {expected}"
+            );
+        }
+    }
 
     #[test]
     fn precomputed_noise_operator_agrees_with_the_full_solution() {
         let solver = RtiSolver::build_default(RtiRoomGeometry::default()).unwrap();
         let std: Vec<f32> = (0..66).map(|i| 0.1 + 0.01 * i as f32).collect();
         let op = solver.noise_operator(&std).unwrap();
+        let diag = solver.cfar_diagnostics(&std).unwrap();
+        assert!((diag.pixel_threshold_median - op.alert_threshold).abs() < 1e-5);
         for (i, t) in [0.0, 1.0, 2.5].into_iter().enumerate() {
             // Strong targets, so that hotspots survive the noisier links.
             let mut targets = canonical_rti_scatterers(t);
@@ -968,14 +1890,156 @@ mod tests {
                 .for_each(|s| s.attenuation_db_per_m *= 4.0);
             let y = solver.simulate_link_deltas(&targets, 0.3, i as u64);
             let observed: Vec<_> = y.iter().copied().map(Some).collect();
-            let full = solver
-                .reconstruct_with_noise(SourceKind::Synthetic, &observed, &std)
+            let (full, full_diag) = solver
+                .reconstruct_with_noise_diagnostics(SourceKind::Synthetic, &observed, &std)
                 .unwrap();
             assert!((full.alert_threshold - op.alert_threshold).abs() < 1e-4);
+            assert!((full_diag.z_threshold - diag.z_threshold).abs() < 1e-4);
             let first = full.hotspots.first().map(|h| (h.x_m, h.y_m));
             assert!(first.is_some());
             assert_eq!(solver.strongest_hotspot(&op, &y), first);
+            let op_spots: Vec<_> = solver
+                .hotspots_with(&op, &y)
+                .into_iter()
+                .map(|h| (h.x_m, h.y_m))
+                .collect();
+            let full_spots: Vec<_> = full.hotspots.iter().map(|h| (h.x_m, h.y_m)).collect();
+            assert_eq!(op_spots, full_spots);
         }
+    }
+
+    #[test]
+    fn cfar_random_field_threshold_is_resolution_invariant_and_validates_inputs() {
+        let room = RtiRoomGeometry::default();
+        let coarse = RtiSolver::build_default(room).unwrap();
+        let fine = RtiSolver::build(room, coarse.nodes.clone(), 54, 45, 0.14, 0.85, 0.22).unwrap();
+        let std = vec![1.0_f32; coarse.links.len()];
+        let d_coarse = coarse.cfar_diagnostics(&std).unwrap();
+        let d_fine = fine.cfar_diagnostics(&std).unwrap();
+
+        assert!((MIN_CFAR_SIGMAS..=NULL_SIGMAS).contains(&d_coarse.z_threshold));
+        assert!((MIN_CFAR_SIGMAS..=NULL_SIGMAS).contains(&d_fine.z_threshold));
+        assert!(d_coarse.lipschitz_l2 > 1.0 && d_coarse.lipschitz_l1 > 1.0);
+        assert!(
+            (d_coarse.z_threshold - d_fine.z_threshold).abs() < 0.12,
+            "z_threshold drifted across 1.5x grid refinement: {} vs {}",
+            d_coarse.z_threshold,
+            d_fine.z_threshold
+        );
+        assert!(
+            d_coarse.pixel_threshold_median < d_coarse.legacy_worst_threshold,
+            "CFAR median threshold ({}) should beat legacy worst ({})",
+            d_coarse.pixel_threshold_median,
+            d_coarse.legacy_worst_threshold
+        );
+        assert_eq!(d_coarse.target_null_fwer, TARGET_NULL_FWER);
+
+        // Zero link noise cleanly falls back to MIN_ALERT without NaN or panic.
+        let zeros = vec![0.0_f32; coarse.links.len()];
+        let d_zero = coarse.cfar_diagnostics(&zeros).unwrap();
+        assert!((d_zero.pixel_threshold_median - MIN_ALERT).abs() < 1e-6);
+        assert!(
+            d_zero
+                .pixel_thresholds
+                .iter()
+                .all(|&t| (t - MIN_ALERT).abs() < 1e-6)
+        );
+
+        // Negative, NaN, and wrong-length noise arrays must be refused fail-closed.
+        let mut neg = std.clone();
+        neg[0] = -0.1;
+        assert!(coarse.cfar_diagnostics(&neg).is_err());
+        let mut nan = std.clone();
+        nan[1] = f32::NAN;
+        assert!(coarse.cfar_diagnostics(&nan).is_err());
+        assert!(coarse.cfar_diagnostics(&std[..10]).is_err());
+    }
+
+    #[test]
+    fn per_pixel_cfar_preserves_quiet_zone_detection_when_far_links_are_noisy_or_dropped() {
+        let solver = RtiSolver::build_default(RtiRoomGeometry::default()).unwrap();
+        // Make links on the right half (x > 0) noisy while links on the left half stay quiet.
+        let std: Vec<f32> = solver
+            .links
+            .iter()
+            .map(|l| {
+                let mid_x = 0.5 * (solver.nodes[l.a].x_m + solver.nodes[l.b].x_m);
+                if mid_x > 0.25 { 2.6 } else { 0.45 }
+            })
+            .collect();
+        let target = SyntheticScatterer {
+            x_m: -1.4,
+            y_m: -0.9,
+            radius_m: 0.34,
+            attenuation_db_per_m: 4.5,
+            behind_wall: false,
+        };
+        let deltas = solver.simulate_link_deltas(&[target], 0.0, 0);
+        // Drop 20% of links to verify masked CFAR under dropout.
+        let observed: Vec<Option<f32>> = deltas
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i % 5 == 0 { None } else { Some(v) })
+            .collect();
+
+        let (cfar, diag) = solver
+            .reconstruct_with_noise_diagnostics(SourceKind::Synthetic, &observed, &std)
+            .unwrap();
+        let legacy = solver
+            .reconstruct_with_legacy_global_noise(SourceKind::Synthetic, &observed, &std)
+            .unwrap();
+
+        assert!(
+            diag.pixel_threshold_min < diag.legacy_worst_threshold * 0.65,
+            "expected quiet-zone CFAR threshold ({}) far below noisy-side legacy worst ({})",
+            diag.pixel_threshold_min,
+            diag.legacy_worst_threshold
+        );
+        assert!(
+            cfar.hotspots
+                .iter()
+                .any(|h| (h.x_m - target.x_m).hypot(h.y_m - target.y_m) < 0.65),
+            "per-pixel CFAR missed quiet-zone target: {:?}",
+            cfar.hotspots
+        );
+        assert!(
+            cfar.hotspots.len() >= legacy.hotspots.len(),
+            "CFAR should recover at least as many true targets as legacy global threshold"
+        );
+    }
+
+    #[test]
+    fn single_reading_cfar_suite_improves_recall_and_keeps_empty_false_hotspots_under_one_percent()
+    {
+        let rep = verify_single_reading_cfar_suite().unwrap();
+        assert_eq!(rep.source, SourceKind::Synthetic);
+        assert!(
+            rep.uwb_cfar_median_threshold < rep.uwb_legacy_threshold * 0.75,
+            "expected >=25% median threshold reduction on 16-link UWB fixture: legacy={:.3} cfar={:.3}",
+            rep.uwb_legacy_threshold,
+            rep.uwb_cfar_median_threshold
+        );
+        assert!(
+            rep.uwb_cfar_recall > rep.uwb_legacy_recall + 0.015,
+            "expected single-reading recall gain on heterogeneous 16-link UWB fixture: legacy={:.1}% cfar={:.1}%",
+            rep.uwb_legacy_recall * 100.0,
+            rep.uwb_cfar_recall * 100.0
+        );
+        assert!(
+            rep.mesh12_cfar_recall > rep.mesh12_legacy_recall + 0.04,
+            "expected >4 pt single-reading recall gain on heterogeneous 12-node fixture: legacy={:.1}% cfar={:.1}%",
+            rep.mesh12_legacy_recall * 100.0,
+            rep.mesh12_cfar_recall * 100.0
+        );
+        assert!(
+            rep.empty_room_gate_passed(),
+            "empty-room false hotspots exceeded 1% cap (trials={}): gauss={}, hetero={}, quant={}, heavy_tail={}",
+            rep.empty_trials_per_regime,
+            rep.empty_gaussian_alarms,
+            rep.empty_hetero_alarms,
+            rep.empty_quantized_alarms,
+            rep.empty_heavy_tail_alarms
+        );
     }
 
     #[test]
