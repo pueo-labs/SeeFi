@@ -1,6 +1,8 @@
 # Legal, Regulatory, Safety & Responsible Use Notice
 
-> **Important Notice (Read Before Operating RF Hardware or Deploying Sensing Workflows):** SeeFi is an open-source, local-first, educational and scientific radio-physics visualization and analysis workstation distributed under the **MIT OR Apache-2.0** dual license. By downloading, compiling, or running SeeFi, you acknowledge and agree to all limitations, legal boundaries, and safety obligations below.
+> **Important Notice (Read Before Operating RF Hardware or Deploying Sensing Workflows):** SeeFi is an open-source, local-first, educational and scientific radio-physics visualization and analysis workstation distributed under the **[MIT](../LICENSE-MIT) OR [Apache-2.0](../LICENSE-APACHE)** dual license. By downloading, compiling, or running SeeFi, you acknowledge and agree to all limitations, legal boundaries, and safety obligations below.
+
+The license texts apply as written. Responsible-use guidance below is separate from those licenses and does not add license conditions. Third-party materials retain their own terms.
 
 ---
 
